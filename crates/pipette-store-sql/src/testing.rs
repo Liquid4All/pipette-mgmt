@@ -518,6 +518,79 @@ mod tests {
             )
         };
         assert!(has_logo_sha256().await?);
+        let session_lease_column_count = || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM information_schema.columns
+                 WHERE table_schema = current_schema() AND table_name = 'queue_jobs'
+                 AND column_name IN ('leased_at', 'session_max_duration', 'session_grant_pending')",
+            )
+            .fetch_one(db.pool())
+        };
+        let session_lease_function_count = || {
+            sqlx::query_scalar::<_, i32>(
+                "SELECT num_nonnulls(to_regprocedure('queue_session_max_duration(text)'),
+                 to_regprocedure('queue_session_json_fields(text, text[])'),
+                 to_regprocedure('queue_clear_lease_start()'))",
+            )
+            .fetch_one(db.pool())
+        };
+        assert_eq!(session_lease_column_count().await?, 3);
+        assert_eq!(session_lease_function_count().await?, 3);
+        let session_campaign_schema_count = || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) + (to_regclass('campaigns_session_account') IS NOT NULL)::int
+                 FROM information_schema.columns
+                 WHERE table_schema = current_schema() AND table_name = 'campaigns'
+                 AND column_name IN ('session_user_id', 'session_org_id')",
+            )
+            .fetch_one(db.pool())
+        };
+        assert_eq!(session_campaign_schema_count().await?, 3);
+        let has_session_org = || {
+            exists(
+                "SELECT EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_schema = current_schema() AND table_name = 'queue_jobs'
+                 AND column_name = 'session_org_id')",
+            )
+        };
+        assert!(has_session_org().await?);
+        let has_session_ready = || {
+            exists(
+                "SELECT EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_schema = current_schema() AND table_name = 'queue_jobs'
+                 AND column_name = 'session_ready')
+                 OR to_regprocedure('queue_clear_session_ready()') IS NOT NULL",
+            )
+        };
+        assert!(has_session_ready().await?);
+        let has_action_type = || {
+            exists(
+                "SELECT EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_schema = current_schema() AND table_name = 'audit_events'
+                 AND column_name = 'action_type')
+                 OR to_regclass('audit_events_session_requested') IS NOT NULL",
+            )
+        };
+        assert!(has_action_type().await?);
+        let moved = crate::migrate::migrate(db, Some(56), false).await?;
+        assert_eq!((moved.to, moved.reverted), (Some(56), vec![57]));
+        assert!(!has_action_type().await?);
+        let moved = crate::migrate::migrate(db, Some(55), false).await?;
+        assert_eq!((moved.to, moved.reverted), (Some(55), vec![56]));
+        assert!(!has_session_ready().await?);
+        let moved = crate::migrate::migrate(db, Some(54), false).await?;
+        assert_eq!((moved.to, moved.reverted), (Some(54), vec![55]));
+        assert!(!has_session_org().await?);
+        let moved = crate::migrate::migrate(db, Some(53), false).await?;
+        assert_eq!((moved.to, moved.reverted), (Some(53), vec![54]));
+        assert_eq!(session_campaign_schema_count().await?, 0);
+        let moved = crate::migrate::migrate(db, Some(52), false).await?;
+        assert_eq!((moved.to, moved.reverted), (Some(52), vec![53]));
+        assert_eq!(session_lease_column_count().await?, 2);
+        let moved = crate::migrate::migrate(db, Some(51), false).await?;
+        assert_eq!((moved.to, moved.reverted), (Some(51), vec![52]));
+        assert_eq!(session_lease_column_count().await?, 0);
+        assert_eq!(session_lease_function_count().await?, 0);
         let moved = crate::migrate::migrate(db, Some(50), false).await?;
         assert_eq!((moved.to, moved.reverted), (Some(50), vec![51]));
         let set_logo = |uri: &'static str| {
@@ -777,7 +850,7 @@ mod tests {
         );
 
         let moved = crate::migrate::migrate(db, None, false).await?;
-        assert_eq!((moved.to, moved.applied), (Some(51), (3..=51).collect()));
+        assert_eq!((moved.to, moved.applied), (Some(57), (3..=57).collect()));
         assert!(has_type().await?);
         assert!(has_outcomes().await?);
         assert!(has_model_params().await?);
@@ -816,6 +889,9 @@ mod tests {
         assert!(has_entry_family().await?);
         assert!(has_family_logos().await?);
         assert!(has_logo_sha256().await?);
+        assert_eq!(session_lease_column_count().await?, 3);
+        assert_eq!(session_lease_function_count().await?, 3);
+        assert!(has_action_type().await?);
         crate::migrate::check(db).await
     }
 
@@ -832,13 +908,11 @@ mod tests {
 
         let test_db = crate::testing::test_db_or_skip!();
         let db = test_db.db();
-        crate::migrate::migrate(db, Some(40), false).await?;
         let store = crate::campaign_groups::SqlCampaignGroupStore::new(db.clone());
         let owner = CampaignOwner::Org {
             org_id: OrgId::mint(),
         };
-        let group = CampaignGroup::new("aa-perf".parse()?, owner.clone(), Timestamp::now());
-        store.create_group(&group).await?;
+        // Written on the current schema, which this build's campaign rows need.
         let campaigns = crate::campaigns::SqlCampaignStore::new(db.clone());
         let mut ids = Vec::new();
         for name in ["older", "newer"] {
@@ -848,6 +922,9 @@ mod tests {
             ids.push(campaign.campaign_id);
         }
         ids.sort();
+        crate::migrate::migrate(db, Some(40), false).await?;
+        let group = CampaignGroup::new("aa-perf".parse()?, owner.clone(), Timestamp::now());
+        store.create_group(&group).await?;
         store.add_members(&group.group_id, &ids).await?;
         let written = [
             r#"{"policies": [], "decided": ["job-1"], "filed": null, "refusal": null}"#,

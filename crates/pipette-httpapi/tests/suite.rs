@@ -52,6 +52,8 @@ mod rfc9421;
 mod route_table;
 mod scoring;
 mod service_accounts;
+mod session_history;
+mod sessions;
 mod unverified;
 mod user_admin;
 mod user_auth;

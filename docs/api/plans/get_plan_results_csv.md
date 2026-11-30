@@ -38,7 +38,7 @@ whose code this build does not know.
 
 `runtime_descriptor_sha256` is the digest of `runtime_descriptor` that the
 scorer stored. The digest leaves out a vault `custom_label`
-([storage.md](../../storage.md#model_descriptor--runtime_descriptor)). It is
+([warehouse.md](../../warehouse.md#model_descriptor--runtime_descriptor)). It is
 `null` on a row that the warehouse stored without a digest. The file contains
 `runtime_catalog_name` instead of the digest. This column contains the
 runtime's catalog name from `descriptor_names` in
@@ -48,7 +48,7 @@ empty for a runtime with no catalog name.
 `model_descriptor_sha256` is the digest of `model_descriptor` that the scorer
 stored. For a vault run, `model_descriptor` is the Hugging Face alias of the
 vault model, so the digest is the alias's
-([storage.md](../../storage.md#model_descriptor--runtime_descriptor)). The file
+([warehouse.md](../../warehouse.md#model_descriptor--runtime_descriptor)). The file
 contains `model_catalog_name` instead of the digest, for example
 `AcmeLM-VL-3B::gguf::q4_0`. The cell is empty for a model with no catalog
 name.
@@ -104,7 +104,5 @@ each non-ASCII character.
 | Status | When |
 |--------|------|
 | 200 | The file, named in its `Content-Disposition` as [The file](#the-file) gives |
-| 401 | Missing or invalid auth headers, or an `X-Client-Id` that is not a `user_…` |
-| 403 | Caller holds neither `read_plans` nor `read_any_plans` |
 | 404 | No `[duckdb]` is configured |
 | 502 | pipette-duckdb is unreachable, refused the query, or took longer than `[duckdb] timeout_secs`; or it lacks a table or column [it must serve](../plans.md#reading-a-plans-results) |

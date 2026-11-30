@@ -56,31 +56,6 @@ Two test sets need more than the command:
   under nextest or with `cargo test -p pipette-store-s3 -- --test-threads=1`;
   plain `cargo test` fails them.
 
-The opt-in recalculation load test needs PostgreSQL and several GB of free RAM.
-The test uses these settings:
-
-- An in-memory S3 submission store.
-- A pool of 32 SQL connections, with the production acquire timeout of 10 seconds.
-- 256 results of 30 MiB each.
-
-```bash
-cargo test -p pipette-pipeline --locked large_recalculation_pool_reproduction -- --ignored --nocapture
-```
-
-To run a smaller test, set `PIP_RECALC_JOBS` (the number of jobs) and
-`PIP_RECALC_MB` (the size of each result in MiB). The test prints the
-recalculation duration apart from the seed time.
-
-To measure the peak memory:
-
-1. Build the test with `--no-run`.
-2. Run the test executable under `/usr/bin/time -l` on macOS, or under
-   `/usr/bin/time -v` on Linux.
-3. Give the same test filter, `--ignored`, and `--nocapture`.
-
-Run the same test on the baseline revision and on the changed revision. Report
-the pool errors, the elapsed time, and the peak memory.
-
 What each gate is for:
 
 - `./ci/lint.sh` runs every check in `ci/checks/`: the repo conventions

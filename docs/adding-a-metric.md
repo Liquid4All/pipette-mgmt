@@ -11,7 +11,7 @@ and adding a metric touches only one of them:
   `parameter_*` column.
 - **The model and runtime descriptors** are what ran: canonical JSON of the
   plan-types `Model` and `Runtime`, copied onto every row
-  ([storage.md § descriptors](storage.md#model_descriptor--runtime_descriptor)),
+  ([warehouse.md § descriptors](warehouse.md#model_descriptor--runtime_descriptor)),
   with the generation flags, load knobs and harness settings beside them as
   `model_flags`, `runtime_flags` and `benchmark_flags`.
 - **A metric** is one figure: `metric`, `value`, `value_stddev` and `unit`. A
@@ -59,7 +59,7 @@ flowchart LR
 | A new figure computed from fields clients already send | The scorer only ([§4.4](#44-derive-the-metric)) | No |
 | A new measured value, as a metric or an input to one | Wire field and validation ([§4.1](#41-the-clients-wire-type), [§4.2](#42-the-servers-wire-type)), scorer ([§4.4](#44-derive-the-metric)), then the clients ([§5](#5-pipette-clients)) | Yes |
 | A fact about the run that is not a result (a memory peak the run held, a token count, a digest) | A wire field as for a metric, then an `observation_*` column in place of a metric ([§4.7](#47-an-observation-instead-of-a-metric)) | Yes |
-| A reading you are not yet sure about | `client_extras`: stored as sent, never scored ([storage.md § `client_extras`](storage.md#client_extras)) | The `pipette` CLI only, on the desktop and in its Android build; no server change |
+| A reading you are not yet sure about | `client_extras`: stored as sent, never scored ([warehouse.md § `client_extras`](warehouse.md#client_extras)) | The `pipette` CLI only, on the desktop and in its Android build; no server change |
 | A property of what ran (the model, the runtime build, a load knob) | Not a metric: plan-types' `Model`, `Runtime` or `RuntimeFlags`, which reach the row as the descriptors and flags | Yes |
 
 A client sends what it measured, not metrics. The scorer treats a submitted
@@ -343,8 +343,8 @@ Document it in:
 | A type's field and its metric | the type's **Submission fields** and **Derived metrics** in [benchmarks.md §2](benchmarks.md#2-benchmark-types) |
 | A field every type may report | the request body table of [httpapi.md §2.7.1.1](httpapi.md#2711-request-body) |
 | A `device_*` field that needs filling guidance | also [Common submission fields](benchmarks.md#common-submission-fields) |
-| An observation column | [storage.md §5](storage.md#5-warehouse-contract) and the type's own list of observations |
-| A new column, how to read it | [storage.md §5](storage.md#5-warehouse-contract) |
+| An observation column | [warehouse.md §1](warehouse.md#1-warehouse-contract) and the type's own list of observations |
+| A new column, how to read it | [warehouse.md §1](warehouse.md#1-warehouse-contract) |
 | How the number is measured | the type's methodology document in the clients' `docs/methodology/` ([§5.7](#57-docs)) |
 | How a `vl_spec_decode` row is compared | [methodology/vl-spec-decode.md](methodology/vl-spec-decode.md) |
 
@@ -367,7 +367,7 @@ are built, gated on the benchmark type when only one type has it
 (`observation_vl_throughput_*`): a success body may carry another type's field,
 and an ungated column stores it. Set it on the failure rows in `record_failure`
 (usually `None`). Name it by the rule in
-[storage.md §5](storage.md#5-warehouse-contract):
+[warehouse.md §1](warehouse.md#1-warehouse-contract):
 `observation_<type>_*` only when no other type could have the fact. An
 observation of memory is not a memory benchmark's result:
 `observation_max_host_bytes` and the `max_host_bytes` that becomes
@@ -380,8 +380,12 @@ to the body's `ResultRow` in `crates/pipette-plan-types/src/results.rs` and its
 `From` impl in `plan_results.rs`, and to `CSV_COLUMNS` in
 `crates/pipette-httpapi/src/api_v1/plans/csv.rs`,
 regenerate `ui/src/lib/api-schema.json` and `ui/src/lib/api-types.ts`
-([development.md](development.md)), list it in [`GET /api/v1/plans/{plan_id}/results.csv`](api/plans/get_plan_results_csv.md#result-rows), §10.8.3
-and §10.8.4, and render it in a view: the Jobs tab's columns are fixed, so add
+([development.md](development.md)), list it in the
+[result rows](api/plans/get_plan_results_csv.md#result-rows) and
+[the file](api/plans/get_plan_results_csv.md#the-file) of
+`GET /api/v1/plans/{plan_id}/results.csv` and in
+[what mgmt reads from pipette-duckdb](warehouse.md#what-pipette-mgmt-reads-from-pipette-duckdb),
+and render it in a view: the Jobs tab's columns are fixed, so add
 an entry to `COLUMNS` in `ui/src/lib/jobs.ts`, `shown: false` unless it belongs
 in the default set; the Jobs CSV then carries it too.
 

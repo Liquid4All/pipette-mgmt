@@ -154,7 +154,7 @@ pub struct SuccessInput {
     pub device_linux_thermal_zones_before: Option<Vec<LinuxThermalZone>>,
     pub device_linux_thermal_zones_after: Option<Vec<LinuxThermalZone>>,
     // Device telemetry as each OS reported it, read by nothing. Ingest keeps
-    // only a JSON array, cut to its cap; see `docs/design/device-telemetry.md`.
+    // only a JSON array, cut to its cap; see `docs/client-integration.md`.
     pub device_hardware_readings: Option<String>,
     pub device_os_throttling_readings: Option<String>,
     pub readiness_gate_waits: Option<String>,
@@ -204,7 +204,7 @@ pub struct SuccessInput {
     /// descriptors: it groups runs measured the same way. A client submits the
     /// readiness block it ran with, never null, and the timeouts as the plan
     /// set them, absent when it set none, so a run on the client's default
-    /// keeps grouping with older rows; see `docs/storage.md`.
+    /// keeps grouping with older rows; see `docs/warehouse.md`.
     pub benchmark_flags: Option<String>,
     /// The host environment the client forwarded into the runtime, as a
     /// `{"envs":[...]}` JSON string. A measurement condition, so it enters no
@@ -225,7 +225,7 @@ pub struct SuccessInput {
     /// it.
     pub device_time_ms: Option<ElapsedMillis>,
     /// A JSON object in a string, for whatever no other field names. Stored as
-    /// sent and never read; see `docs/storage.md`.
+    /// sent and never read; see `docs/warehouse.md`.
     pub client_extras: Option<String>,
     /// Capped at ingest and stored apart from the body; see
     /// `record_submission` in mgmt.
@@ -310,6 +310,9 @@ pub struct SuccessInput {
     pub decision_latency_batch_ms_stddev: Option<NonNegativeMillis>,
     /// For a `session` benchmark, this field holds the session duration in whole seconds.
     pub session_duration: Option<u64>,
+    /// For a `session` benchmark, how the session ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_end: Option<super::SessionExit>,
 
     // Not namespaced by benchmark type, so every type that serves a corpus
     // answers "which corpus did this row measure?" in one column.
@@ -369,7 +372,8 @@ pub enum FailureCode {
     /// - A host check (battery, GPU driver) refused the run.
     DeviceError,
     /// The readiness wait timed out: the device stayed too hot or busy to
-    /// measure. Sent with `retriable: false`.
+    /// measure. Sent with `retriable: false`, so a cell that keeps every
+    /// device too hot or busy fails once instead of going round the fleet.
     DeviceNotReady,
     /// The client failed before or after the runtime ran:
     /// - A vault fetch, an install or the spec failed.

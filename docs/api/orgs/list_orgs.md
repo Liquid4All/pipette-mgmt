@@ -19,4 +19,3 @@ Under the bare `read_orgs` it lists the caller's own organization alone
 |--------|------|
 | 200 | The organizations in scope, in one page |
 | 400 | `counts` is not a boolean |
-| 403 | The caller holds no `read_orgs` |

@@ -3,7 +3,8 @@
 A **campaign group** lists campaigns of one owner together, such as the
 per-device campaigns of one study, so they can be read and checked as one set.
 A group changes nothing in its campaigns: each keeps its plans, its owner and
-its history, whether it joins a group, leaves one or outlives one.
+its history, whether it joins a group, leaves one or outlives one. A
+[session campaign](campaigns.md#session-campaigns) joins no group.
 
 The database keeps groups
 ([where records live](../storage.md#11-where-records-live)).
@@ -122,17 +123,8 @@ are in pipette-duckdb, and a job that finished before the policy was turned on
 counts too. So a policy acts on the plan a campaign runs when it is turned on,
 and on every later one.
 
-- **A re-run does not wait for the rows.** If a job has a recorded outcome but
-  no rows in pipette-duckdb, the run reads its submission body. It builds rows
-  as the scorer does.
-  If those rows give a re-run, the run reads the body again before filing.
-  If the body changed or cannot be read, the job waits for the next run.
-  Otherwise, the re-run records the value that the body gives. Any other
-  outcome waits for the rows in
-  pipette-duckdb: a mark, a kept result, a job left as it is, and the outcome
-  of a re-run. The earlier runs of a re-run chain are read from
-  pipette-duckdb only, so a job whose earlier run has no rows yet waits. The
-  run does not read the body of an eval's job or of a held submission.
+- **A re-run does not wait for the rows.** A policy can re-run a job before
+  pipette-duckdb has its rows; any other outcome waits for them.
 
 - **One revision per campaign per run.** It re-runs each flagged job that a
   policy flagging it has re-runs left for, and marks failed each other flagged
@@ -159,10 +151,7 @@ and on every later one.
   the campaign keeps the stopped plan.
 - **A plan that cannot be filed again is reported.** Its document is gone, no
   longer matches the plan, or is refused, such as for a deadline that has
-  passed. The first run that meets it fails, and later runs log it and do not
-  try it again while the plan, the policies and the release stay the same.
-  The first run of a new release tries it once more, as the release may fix
-  the cause.
+  passed.
 - **A kept job is read once.** It is not read again until a policy changes.
   Turning a policy on or off, or saving changes to one that is on, makes the
   next run read every answered job again under the new values, and so does the
@@ -177,11 +166,6 @@ and on every later one.
   The campaign's last filing stays, so a policy turned on again later still
   holds the campaign while that filing's jobs wait; until that hold ends, the
   listing shows no policy for the campaign.
-- **Missing model params are logged.** While `model_params` is on, each run
-  logs the result rows it reads that lack model params, by the key an entry
-  for their model would take, with the row and job counts. It files nothing.
-  Turning it on makes the next run read every answered job's rows once, so it
-  logs every key; later runs read only the jobs answered since.
 - **Vault resources are read from the job.** `vault_resource` reads each job's
   source, the body it was queued with, so it flags a job whose device reported
   a failure, though such rows record no model or runtime. Like the other
@@ -221,9 +205,7 @@ next `attempt`.
 
 A revision the campaign does not move onto records nothing, the preview
 records nothing, and `model_params` re-runs nothing. The rows stay when a
-later revision drops their jobs, and go with their group. Re-runs filed before
-the rows were recorded get theirs from `pipette-mgmt db backfill-rerun-results`
-([cli.md](../cli.md#pipette-mgmt-db-backfill-rerun-results-group_id)).
+later revision drops their jobs, and go with their group.
 [`GET …/rerun-results`](campaign-groups/list_campaign_group_rerun_results.md)
 reads them with a summary per policy.
 

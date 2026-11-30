@@ -2,7 +2,8 @@
 
 The campaigns in the caller's reach, in the standard cursor-paginated envelope
 ([pagination](../../httpapi.md#13-pagination)), whose `items`
-are campaign records. The filters narrow **inside** the caller's reach and never
+are campaign records. The listing leaves out every
+[session campaign](../campaigns.md#session-campaigns). The filters narrow **inside** the caller's reach and never
 widen it. Naming an owner outside it gives an empty page rather than a `403`:
 
 | Query parameter | Meaning |

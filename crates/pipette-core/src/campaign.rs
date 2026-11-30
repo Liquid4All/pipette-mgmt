@@ -8,11 +8,15 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use pipette_plan_types::{
-    CampaignGroupId, CampaignGroupPolicy, CampaignId, CampaignState, JobId, Labels,
-    NonEmptyTrimmedString, PlanId, PolicyDeferral, PolicyKind, PrincipalOwner,
+    CampaignGroupId, CampaignGroupPolicy, CampaignId, CampaignState, EmptyStringError, JobId,
+    Labels, NonEmptyTrimmedString, OrgId, PlanId, PolicyDeferral, PolicyKind, PrincipalOwner,
+    UserId,
 };
 
 use crate::types::Mint;
+
+/// The default name of a session campaign.
+pub const SESSION_CAMPAIGN_NAME: &str = "sessions";
 
 /// Who a campaign belongs to, and therefore who may administer it. Read as it
 /// stands; unlike a device's owner, never absent.
@@ -29,8 +33,9 @@ pub struct Campaign {
     pub name: NonEmptyTrimmedString,
     /// The organization that owns this, and therefore who may repoint it.
     pub owner: CampaignOwner,
-    /// The plan being executed; `None` only on a record from before a campaign
-    /// was created with its first plan. Moved only by [`advance`](Self::advance),
+    /// The plan that the campaign runs. A session campaign has no current plan
+    /// until its first session. Some older campaigns also have no current plan.
+    /// Only [`advance`](Self::advance) moves it,
     /// so it never disagrees with the plan's `campaign_id`. A claim, not a proof:
     /// disclosure is decided where the plan is read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -50,6 +55,12 @@ pub struct Campaign {
     /// When any field here last changed: a rename, new labels, a state change,
     /// or a hand-off to another owner. Equal to `created_at` on a fresh record.
     pub updated_at: Timestamp,
+    /// The account whose sessions this campaign holds. A session campaign holds
+    /// session plans only: it takes no plan document and joins no group, and
+    /// the campaign listings leave it out. [`Campaign::new_session`] creates a
+    /// session campaign for an account in an organization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_of: Option<UserId>,
 }
 
 impl From<Campaign> for pipette_plan_types::Campaign {
@@ -113,11 +124,37 @@ impl NewCampaign {
             state_note: None,
             created_at,
             updated_at: created_at,
+            session_of: None,
         }
     }
 }
 
 impl Campaign {
+    /// Create a session campaign for `user_id` that `org_id` owns.
+    /// The campaign holds no plan until the account files its first session.
+    pub fn new_session(
+        user_id: UserId,
+        org_id: OrgId,
+        created_at: Timestamp,
+    ) -> Result<Campaign, EmptyStringError> {
+        Ok(Campaign {
+            campaign_id: CampaignId::mint(),
+            name: NonEmptyTrimmedString::try_new(SESSION_CAMPAIGN_NAME)?,
+            owner: CampaignOwner::Org { org_id },
+            current_plan_id: None,
+            labels: Labels::default(),
+            state: CampaignState::Active,
+            state_note: None,
+            created_at,
+            updated_at: created_at,
+            session_of: Some(user_id),
+        })
+    }
+
+    pub fn is_session(&self) -> bool {
+        self.session_of.is_some()
+    }
+
     /// Move onto `plan_id`, the plan ingestion just filed into this campaign;
     /// nothing hands this an arbitrary plan. Re-advancing onto the current plan,
     /// as a retried ingest does, is a no-op.
@@ -561,6 +598,7 @@ mod tests {
             state_note: None,
             created_at: now,
             updated_at: now,
+            session_of: None,
         };
         assert_eq!(
             serde_json::to_value(pipette_plan_types::Campaign::from(record.clone()))?,

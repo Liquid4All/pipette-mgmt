@@ -275,11 +275,11 @@ type JobEntry = (
 );
 
 /// A manifest as `put_plan` writes it.
-struct StoredPlan {
-    status: String,
+pub(crate) struct StoredPlan {
+    pub(crate) status: String,
     campaign_id: Option<String>,
     submitted_by: Option<String>,
-    body: String,
+    pub(crate) body: String,
     /// The per-job fields the span write compares.
     span_jobs: ManifestJobs,
 }
@@ -310,7 +310,7 @@ fn take_text(body: &mut Map<String, Value>, field: &str) -> Result<Option<String
 }
 
 /// Split `manifest` into its `plans` columns, body and span jobs.
-fn split(manifest: &PlanManifest) -> anyhow::Result<StoredPlan> {
+pub(crate) fn split(manifest: &PlanManifest) -> anyhow::Result<StoredPlan> {
     let plan_id = &manifest.plan_id;
     let Value::Object(mut body) = serde_json::to_value(manifest)? else {
         return Err(SplitError::NotAnObject {
@@ -1410,12 +1410,29 @@ impl PlanStore for SqlPlanStore {
                 } else {
                     // A joiner writes this row too, so a join that this
                     // transaction did not see makes one of the two retry.
-                    let deleted = sqlx::query("DELETE FROM queue_jobs WHERE job_id = $1")
-                        .bind(job_id.as_str())
-                        .execute(&mut *tx)
-                        .await?
-                        .rows_affected();
-                    if deleted > 0 {
+                    let deleted: Option<bool> = sqlx::query_scalar(
+                        "DELETE FROM queue_jobs WHERE job_id = $1
+                         RETURNING session_max_duration IS NOT NULL",
+                    )
+                    .bind(job_id.as_str())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    if let Some(session) = deleted {
+                        if session {
+                            // The pending submission reserved this job before
+                            // its body write. Let it or its repair settle first.
+                            if crate::session_audit::pending_submission(&mut tx, job_id).await? {
+                                return Err(sqlx::Error::Protocol(format!(
+                                    "session {job_id} has a pending submission"
+                                )));
+                            }
+                            crate::session_audit::append_cancelled(
+                                &mut tx,
+                                job_id,
+                                jiff::Timestamp::now(),
+                            )
+                            .await?;
+                        }
                         MembershipEnd::Retired
                     } else {
                         MembershipEnd::Absent

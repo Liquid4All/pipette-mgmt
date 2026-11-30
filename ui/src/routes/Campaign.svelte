@@ -136,7 +136,7 @@
       campaigns(signer, ownedQuery(scope, [], cursor, ROUTE_PAGE_MAX)))).items));
   }
   const vocabulary = $derived(known.data ?? new Map<string, string[]>());
-  const under = $derived(view ? ownerBranch(view.owner, session.known, CAMPAIGN_PAGES) : null);
+  const under = $derived(view ? ownerBranch(view.owner, session.known, CAMPAIGN_PAGES, session.readsRoster) : null);
   // Set again on each tab, as every step to another address clears it.
   $effect(() => {
     void here.path;

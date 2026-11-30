@@ -537,7 +537,7 @@ impl ClientRights {
     /// The request span carries `client_id`, `method` and `path`, so the event
     /// does not repeat them.
     pub fn require(&self, permission: ClientPermission) -> Result<(), AppError> {
-        if pipette_core::client_permission::effective_holds(self.0.as_ref(), permission) {
+        if self.holds(permission) {
             return Ok(());
         }
         tracing::warn!(
@@ -547,6 +547,11 @@ impl ClientRights {
         Err(AppError::Forbidden(format!(
             "client lacks the {permission} permission"
         )))
+    }
+
+    /// Check permission without constructing an error when it is absent.
+    pub fn holds(&self, permission: ClientPermission) -> bool {
+        pipette_core::client_permission::effective_holds(self.0.as_ref(), permission)
     }
 }
 
@@ -1355,6 +1360,19 @@ impl CatalogReader {
                 UserStatus::Active => user_org(state, &user.user_id).await,
                 UserStatus::Disabled => Ok(None),
             },
+        }
+    }
+
+    /// Return `true` only for an approved device that holds `host_sessions`.
+    pub async fn sees_sessions(&self, state: &AppState) -> Result<bool, AppError> {
+        let Self::Client(client) = self else {
+            return Ok(false);
+        };
+        match client.status {
+            ClientStatus::Approved => Ok(ClientRights::load(state, &client.client_id)
+                .await?
+                .holds(ClientPermission::HostSessions)),
+            ClientStatus::Pending => Ok(false),
         }
     }
 }

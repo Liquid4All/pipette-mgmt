@@ -480,8 +480,8 @@ pub(crate) async fn administers_org(
     Ok(reach.is_some_and(|scope| scope.may_administer(Some(org_id))))
 }
 
-/// The devices the organization `reference` names owns. Two grants: the rows
-/// are whole device records, beyond `read_orgs`.
+/// Get the devices that the organization identified by `reference` owns.
+/// See [`inventory_org`] for the required permissions.
 pub async fn devices(
     state: &AppState,
     caller: Caller<'_>,
@@ -494,8 +494,9 @@ pub async fn devices(
     Ok((org, clients))
 }
 
-/// [`devices`] by id alone, each with the ownership that puts it there, on the
-/// same two grants: for a listing that reads only the records its page draws.
+/// Get each device ID and its ownership record for the organization.
+/// The caller can then load device records for the requested page.
+/// See [`inventory_org`] for the required permissions.
 pub async fn device_owners(
     state: &AppState,
     caller: Caller<'_>,
@@ -508,7 +509,9 @@ pub async fn device_owners(
     Ok((org, owners))
 }
 
-/// The organization whose inventory `caller` may read: [`devices`]'s two grants.
+/// Resolve the organization whose inventory `caller` may read.
+/// The caller needs `read_clients` for its own organization and also needs
+/// `read_any_orgs` for another organization.
 async fn inventory_org(
     state: &AppState,
     caller: Caller<'_>,
@@ -517,7 +520,6 @@ async fn inventory_org(
     // Checked here rather than by a gate: the fleet listing reaches this only
     // through its `org_id` filter, and the overview only for its device section.
     let rights = caller.rights;
-    rights.require(UserPermission::ReadOrgs)?;
     rights.require(UserPermission::ReadClients)?;
     let scope = reach_of(
         state,

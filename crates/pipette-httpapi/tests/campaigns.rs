@@ -9,11 +9,13 @@ use std::time::Duration;
 
 use anyhow::Context;
 use axum::http::StatusCode;
+use futures::TryStreamExt;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use pipette_core::campaign::{Campaign, CampaignOwner};
+use pipette_core::plan::PlanManifest;
 use pipette_core::types::Mint;
 use pipette_httpapi::state::AppState;
 use pipette_plan_types::{
@@ -404,6 +406,23 @@ impl CampaignStore for GatedPut {
         self.entered.notify_one();
         self.release.notified().await;
         self.inner.put_campaign(campaign).await
+    }
+    async fn session_campaign(&self, candidate: &Campaign) -> anyhow::Result<Campaign> {
+        self.inner.session_campaign(candidate).await
+    }
+    async fn publish_session(
+        &self,
+        read: &Campaign,
+        updated: &Campaign,
+        plan: &PlanManifest,
+        required_org: Option<&OrgId>,
+        requested: &pipette_plan_types::AuditEvent,
+    ) -> anyhow::Result<bool> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        self.inner
+            .publish_session(read, updated, plan, required_org, requested)
+            .await
     }
     async fn list_campaigns(
         &self,
@@ -6388,4 +6407,125 @@ async fn a_refused_recalculation_files_nothing(
         vec![]
     );
     assert_still_on(&state, &campaign_id, &first).await
+}
+
+// ── session campaigns ───────────────────────────────────────────────────────
+
+async fn session_campaign_of(state: &AppState, signer: &UserSigner) -> anyhow::Result<Campaign> {
+    let org_id = org_of(state, &signer.1).await?;
+    Ok(pipette_pipeline::campaign_admin::session_campaign(
+        state.campaign_store.as_ref(),
+        &signer.1,
+        &org_id,
+    )
+    .await?)
+}
+
+#[tokio::test]
+async fn a_session_campaign_takes_no_campaign_write() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let Some(sql) = seeded_sql_state(dir.path()).await? else {
+        return Ok(());
+    };
+    let state = &sql.state;
+    let owner = operator(state).await?;
+    let session = session_campaign_of(state, &owner).await?;
+    let id = session.campaign_id.to_string();
+    let base = a_plan_id();
+    let at = |suffix: &str| format!("/api/v1/campaigns/{id}{suffix}");
+    let mut writes = writes_to(
+        &id,
+        &base,
+        "job-0195c3e2-a4f3-7b8c-9d1e-2f3a4b5c6d7e",
+        session.owner.org_id(),
+    );
+    writes.extend([
+        CampaignWrite {
+            method: "PUT",
+            uri: at(&format!("/document?base_plan_id={base}")),
+            body: Some(("application/toml", ONE_CELL_PLAN.to_string())),
+        },
+        CampaignWrite {
+            method: "POST",
+            uri: at(&format!("/revert?base_plan_id={base}")),
+            body: Some(("application/json", json!({ "plan_id": base }).to_string())),
+        },
+        CampaignWrite {
+            method: "POST",
+            uri: at("/tags"),
+            body: Some((
+                "application/json",
+                json!({ "plan_id": base, "name": "v1", "message": "first" }).to_string(),
+            )),
+        },
+    ]);
+
+    let refusal = format!(
+        "campaign {id} is a session campaign: it holds the sessions of one account, and takes no other write"
+    );
+    futures::stream::iter(writes.iter().map(anyhow::Ok))
+        .try_for_each(async |write| {
+            let resp = send_write_as(state, &owner, write).await?;
+            let status = resp.status();
+            let body = body_json(resp).await?;
+            assert_eq!(
+                (status, body["error"].as_str()),
+                (StatusCode::CONFLICT, Some(refusal.as_str())),
+                "{} {}",
+                write.method,
+                write.uri
+            );
+            Ok(())
+        })
+        .await?;
+    assert_eq!(stored_campaign(state, &id).await?, session);
+
+    // The overview offers none of the refused writes, so the console draws none.
+    let (status, overview) = get_as(state, &owner, &at("/overview")).await?;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    [
+        "may_administer",
+        "may_edit_variants",
+        "may_rerun",
+        "may_tag",
+    ]
+    .into_iter()
+    .for_each(|flag| assert_eq!(overview[flag], json!(false), "{flag}: {overview}"));
+    assert_nothing_staged(state).await
+}
+
+#[tokio::test]
+async fn the_campaign_listings_leave_a_session_campaign_out() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let Some(sql) = seeded_sql_state(dir.path()).await? else {
+        return Ok(());
+    };
+    let state = &sql.state;
+    let owner = operator(state).await?;
+    let session = session_campaign_of(state, &owner).await?;
+    assert_eq!(session_campaign_of(state, &owner).await?, session);
+    let (listed, plan_id) = created_campaign(state, &owner, &[("name", "Nightly")]).await?;
+
+    let (status, page) = get_as(state, &owner, "/api/v1/campaigns").await?;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(campaign_ids(&page)?, vec![listed.clone()]);
+
+    let uri = format!("/api/v1/campaigns?plan_id={plan_id}");
+    let (status, page) = get_as(state, &owner, &uri).await?;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(campaign_ids(&page)?, vec![listed]);
+
+    let mut plan = manifest(state, &plan_id).await?;
+    plan.campaign_id = Some(session.campaign_id.clone());
+    state.plan_store.put_plan(&plan).await?;
+    let (status, page) = get_as(state, &owner, &uri).await?;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(campaign_ids(&page)?.is_empty(), "{page}");
+
+    let org_id = session.owner.org_id();
+    let (status, overview) =
+        get_as(state, &owner, &format!("/api/v1/orgs/{org_id}/overview")).await?;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    assert_eq!(overview["campaigns"]["total"], json!(1), "{overview}");
+    Ok(())
 }

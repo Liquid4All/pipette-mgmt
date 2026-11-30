@@ -7,7 +7,8 @@ use serde_json::{Map, Value};
 
 use pipette_plan_types as pt;
 use pipette_plan_types::UserPermission::{
-    CancelPlans, ManageAnyOrgs, ManageClients, ManageOrgs, ReadAnyPlans, ReadOrgs, ReadPlans,
+    CancelPlans, ManageAnyOrgs, ManageClients, ManageOrgs, OpenSessions, ReadAnyPlans, ReadOrgs,
+    ReadPlans,
 };
 
 use pipette_pipeline::variant_edit::VariantEdit;
@@ -19,8 +20,8 @@ use super::{
 use crate::api_v1::plans::csv::columns_description;
 use crate::gate::Gate::{Active, Needs};
 use crate::router::{
-    ADMINISTER_CAMPAIGN, CREATE_ORGS, EDIT_ORG_CATALOG, FILE_PLANS, PREVIEW_POLICIES,
-    READ_CAMPAIGN, READ_FLEET, READ_ORG_DEVICES,
+    ADMINISTER_CAMPAIGN, CANCEL_SESSION, CREATE_ORGS, EDIT_ORG_CATALOG, FILE_PLANS,
+    PREVIEW_POLICIES, READ_CAMPAIGN, READ_FLEET, READ_SESSION,
 };
 
 /// [`Auth::Gated`] by the gate's expression, as `router.rs` spells it.
@@ -85,7 +86,7 @@ pub(super) fn operations() -> Vec<Operation> {
     use Method as M;
     use Tag::{
         CampaignGroups, Campaigns, DescriptorCatalog, Devices, Document, Models, Organizations,
-        Plans, Users, Vault,
+        Plans, Sessions, Users, Vault,
     };
 
     vec![
@@ -796,7 +797,7 @@ pub(super) fn operations() -> Vec<Operation> {
             "/api/v1/orgs/{org_id}/clients",
             "list_org_clients",
             Devices,
-            gated!(READ_ORG_DEVICES),
+            gated!(READ_FLEET),
         )
         .summary("List an organization's devices")
         .reply(200, "The devices", [json::<pt::ListPage<pt::ClientView>>()]),
@@ -917,6 +918,56 @@ pub(super) fn operations() -> Vec<Operation> {
         .human_only()
         .never(&[404])
         .empty(204, "Removed, or there was no such row"),
+        op(
+            M::GET,
+            "/api/v1/sessions",
+            "list_sessions",
+            Sessions,
+            gated!(READ_FLEET),
+        )
+        .summary("List the sessions of the fleet, newest first")
+        .errors(&[404])
+        .query::<pt::SessionListQuery>()
+        .reply(
+            200,
+            "A page of sessions",
+            [json::<pt::ListPage<pt::SessionHistoryRow>>()],
+        ),
+        op(
+            M::POST,
+            "/api/v1/sessions",
+            "open_session",
+            Sessions,
+            gated!(Needs(OpenSessions)),
+        )
+        .summary("Open a session on one device")
+        .errors(&[404, 409, 503])
+        .human_only()
+        .body(json_body::<pt::OpenSessionRequest>())
+        .reply(201, "The filed session", [json::<pt::SessionFiled>()]),
+        op(
+            M::GET,
+            "/api/v1/sessions/{plan_id}",
+            "get_session",
+            Sessions,
+            gated!(READ_SESSION),
+        )
+        .summary("Read a session")
+        .reply(200, "The session", [json::<pt::SessionView>()]),
+        op(
+            M::POST,
+            "/api/v1/sessions/{plan_id}/cancel",
+            "cancel_session",
+            Sessions,
+            gated!(CANCEL_SESSION),
+        )
+        .summary("Cancel a session")
+        .errors(&[409])
+        .reply(
+            202,
+            "The cancel, and what it found",
+            [json::<pt::PlanCancelRequested>()],
+        ),
         op(
             M::GET,
             "/api/v1/campaigns",

@@ -6,6 +6,8 @@
 //! A response is not sent: a client builds
 //! [`BenchmarkSubmissionPayload`](crate::submission::BenchmarkSubmissionPayload) from it.
 
+use std::num::{NonZeroUsize, TryFromIntError};
+
 use serde::{Deserialize, Serialize};
 
 use crate::benchmark::BenchmarkDefinition;
@@ -54,9 +56,26 @@ pub struct RunRequest {
     pub model_flags: Option<ModelFlags>,
     pub benchmark_flags: Option<BenchmarkFlags>,
     pub benchmark: BenchmarkDefinition,
+    /// Measured reps of a timing cell, from [`Self::resolve_reps`] when the
+    /// request is built. Skipped: `benchmark_flags` already carries it.
+    #[serde(skip)]
+    pub reps: NonZeroUsize,
 }
 
+/// Measured reps a timing cell takes when its plan sets no `repetitions`.
+pub const DEFAULT_REPS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(4);
+
 impl RunRequest {
+    /// The measured reps a cell with `flags` takes: its `repetitions`, else
+    /// [`DEFAULT_REPS`].
+    pub fn resolve_reps(flags: Option<&BenchmarkFlags>) -> Result<NonZeroUsize, TryFromIntError> {
+        flags
+            .and_then(BenchmarkFlags::repetitions)
+            .map_or(Ok(DEFAULT_REPS), |count| {
+                NonZeroUsize::try_from(usize::try_from(i32::from(count))?)
+            })
+    }
+
     /// The cell's flags in flat form, or an all-unset ref when the run carries
     /// none. Engines overlay their values and convert back for
     /// [`RunResponse::runtime_flags`], so reported flags are validated like an
@@ -94,6 +113,7 @@ impl RunRequest {
                 model_type: axes.2,
                 http_timeout_seconds: None,
                 attempt_timeout_seconds: None,
+                repetitions: None,
                 _doomloop_obsolete: None,
                 _bench_timeout_obsolete: None,
                 readiness: None,
@@ -433,7 +453,27 @@ mod tests {
                 parameter_seed: None,
                 samples: None,
             }),
+            reps: DEFAULT_REPS,
         })
+    }
+
+    /// A cell's `repetitions` sets its reps; none, or no flags, keeps the
+    /// default.
+    #[rstest]
+    #[case::set(Some(3), 3)]
+    #[case::unset(None, 5)]
+    fn a_request_resolves_its_reps(
+        #[case] repetitions: Option<i32>,
+        #[case] expected: usize,
+    ) -> anyhow::Result<()> {
+        let flags = BenchmarkFlags::PrefillThroughputLlamacppCliStockToolsGgufText {
+            attempt_timeout_seconds: None,
+            repetitions: repetitions.map(crate::PositiveCount::try_new).transpose()?,
+            readiness: None,
+        };
+        assert_eq!(RunRequest::resolve_reps(Some(&flags))?.get(), expected);
+        assert_eq!(RunRequest::resolve_reps(None)?, DEFAULT_REPS);
+        Ok(())
     }
 
     /// `Debug` is logged at dispatch. One case per model shape: each has its

@@ -15,7 +15,10 @@ use pipette_plan_types::{
     AuditAction, AuditActor, AuditEvent, AuditEventId, AuditOutcome, AuditTarget, CampaignGroupId,
     CampaignId, ClientId, JobId, OrgId, PlanId, UserId, VaultResourceId,
 };
-use pipette_store::{AuditFilter, AuditPage, AuditStore, UnreadableObjectError};
+use pipette_store::{
+    AuditFilter, AuditPage, AuditStore, SESSION_ACTIONS, SESSION_UPDATE_ACTIONS, SessionFilter,
+    UnreadableObjectError,
+};
 
 use crate::db::SqlDatabase;
 use crate::listing::Keyspace;
@@ -219,7 +222,6 @@ fn listing(filter: &AuditFilter, before: Option<&str>, limit: i64) -> (String, V
             })
             .collect()
     };
-    let limit = bind(Param::Int(limit));
     let (from, body) = if driver == "audit_events" {
         ("audit_events d".to_owned(), "d.body")
     } else {
@@ -228,6 +230,12 @@ fn listing(filter: &AuditFilter, before: Option<&str>, limit: i64) -> (String, V
             "e.body",
         )
     };
+    if filter.hide_sessions {
+        let kinds = bind(Param::Texts(SESSION_ACTIONS.map(str::to_owned).into()));
+        let event = if driver == "audit_events" { "d" } else { "e" };
+        conditions.push(format!("COALESCE({event}.action_type, '') <> ALL({kinds})"));
+    }
+    let limit = bind(Param::Int(limit));
     let branch = |split: Option<String>| {
         let mut all = conditions.clone();
         all.extend(split);
@@ -285,17 +293,39 @@ pub(crate) async fn append_in_transaction(
     let orgs = orgs.as_slice();
     let (record_types, record_ids) = named_records(event);
     let (record_types, record_ids) = (record_types.as_slice(), record_ids.as_slice());
-    sqlx::query(
-        "INSERT INTO audit_events (event_id, at, outcome, actor_type, body)
-         VALUES ($1, $2, $3, $4, $5)",
+    let session_job_id = match &event.action {
+        AuditAction::SessionRequested { job_id, .. }
+        | AuditAction::SessionStarted { job_id, .. }
+        | AuditAction::SessionEnded { job_id, .. } => Some(job_id.as_str()),
+        AuditAction::Http { .. }
+        | AuditAction::Cli { .. }
+        | AuditAction::CatalogRename { .. }
+        | AuditAction::CatalogMerge { .. }
+        | AuditAction::CatalogRemoveMember { .. }
+        | AuditAction::CatalogSetFamily { .. }
+        | AuditAction::CatalogSetFamilyLogo { .. }
+        | AuditAction::CatalogMoveToGlobal { .. }
+        | AuditAction::FirstClerkSignIn { .. }
+        | AuditAction::GroupPolicy { .. } => None,
+    };
+    let inserted = sqlx::query(
+        "INSERT INTO audit_events
+             (event_id, at, outcome, actor_type, action_type, body, session_job_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (session_job_id, action_type) WHERE session_job_id IS NOT NULL DO NOTHING",
     )
     .bind(event_id)
     .bind(event.created_at.to_sqlx())
     .bind(outcome)
     .bind(actor_type)
+    .bind(event.action.kind())
     .bind(body)
+    .bind(session_job_id)
     .execute(&mut **tx)
     .await?;
+    if inserted.rows_affected() == 0 {
+        return Ok(());
+    }
     sqlx::query(
         "INSERT INTO audit_event_orgs (org_id, event_id, outcome, actor_type)
          SELECT org_id, $2, $3, $4 FROM unnest($1::text[]) AS org (org_id)",
@@ -319,6 +349,118 @@ pub(crate) async fn append_in_transaction(
     Ok(())
 }
 
+/// Decode the event and check that its ID matches the row key.
+pub(crate) fn read_row(
+    (event_id, body): (String, String),
+) -> Result<AuditEvent, UnreadableObjectError> {
+    match serde_json::from_str::<StoredEvent>(&body).map(AuditEvent::from) {
+        Ok(event) if event.event_id.as_str() == event_id => Ok(event),
+        Ok(_) => Err(UnreadableObjectError {
+            key: EVENTS.report_key(&event_id),
+            reason: "the body names another event".into(),
+        }),
+        Err(e) => Err(UnreadableObjectError {
+            key: EVENTS.report_key(&event_id),
+            reason: e.to_string(),
+        }),
+    }
+}
+
+/// The statement for one round of the session history: the Requested
+/// entries, newest first. A filter joins the record rows of the session user
+/// and the device, which the entry names.
+fn session_listing(
+    filter: &SessionFilter,
+    before: Option<&str>,
+    limit: i64,
+) -> (String, Vec<Param>) {
+    let mut params = Vec::new();
+    let mut bind = |param: Param| {
+        params.push(param);
+        format!("${}", params.len())
+    };
+    let records = [
+        ("user", filter.user_id.as_ref().map(UserId::as_str)),
+        ("client", filter.client_id.as_ref().map(ClientId::as_str)),
+    ];
+    let joins: String = records
+        .into_iter()
+        .filter_map(|(kind, id)| Some((kind, id?)))
+        .enumerate()
+        .map(|(n, (kind, id))| {
+            let (kind, id) = (bind(Param::Text(kind.into())), bind(Param::Text(id.into())));
+            format!(
+                " JOIN audit_event_records r{n} ON r{n}.event_id = d.event_id \
+                 AND r{n}.record_type = {kind} AND r{n}.record_id = {id}"
+            )
+        })
+        .collect();
+    let cursor = before
+        .map(|before| format!(" AND d.event_id < {}", bind(Param::Text(before.into()))))
+        .unwrap_or_default();
+    let limit = bind(Param::Int(limit));
+    // Keep the index predicate literal so PostgreSQL can match it in a generic plan.
+    let sql = format!(
+        "SELECT d.event_id AS event_id, d.body AS body FROM audit_events d{joins} \
+         WHERE d.action_type = 'session_requested'{cursor} ORDER BY d.event_id DESC LIMIT {limit}"
+    );
+    (sql, params)
+}
+
+impl SqlAuditStore {
+    /// Return matching events newest first. A cursor requires another visible
+    /// event. Unreadable rows do not count toward the page size.
+    async fn paged(
+        &self,
+        name: &'static str,
+        before: Option<&AuditEventId>,
+        limit: NonZeroUsize,
+        admits: impl Fn(&AuditAction) -> bool,
+        statement: impl Fn(Option<&str>, i64) -> (String, Vec<Param>),
+    ) -> anyhow::Result<AuditPage> {
+        let mut page = AuditPage::default();
+        let mut cursor = before.map(|id| id.as_str().to_string());
+        let batch_size = limit.get().saturating_add(1);
+        let mut unreadable_through_page = 0;
+        loop {
+            let (sql, params) = statement(cursor.as_deref(), i64::try_from(batch_size)?);
+            let rows: Vec<(String, String)> = self
+                .db
+                .fetch_all(name, || {
+                    params.iter().fold(
+                        sqlx::query_as(AssertSqlSafe(sql.clone())),
+                        |query, param| match param {
+                            Param::Text(value) => query.bind(value.as_str()),
+                            Param::Texts(values) => query.bind(values.as_slice()),
+                            Param::Int(value) => query.bind(*value),
+                        },
+                    )
+                })
+                .await?;
+            let more = rows.len() == batch_size;
+            for row in rows {
+                cursor = Some(row.0.clone());
+                match read_row(row) {
+                    Ok(event) if admits(&event.action) => {
+                        if page.items.len() == limit.get() {
+                            page.resume_after = page.items.last().map(|item| item.event_id.clone());
+                            page.unreadable.truncate(unreadable_through_page);
+                            return Ok(page);
+                        }
+                        page.items.push(event);
+                        unreadable_through_page = page.unreadable.len();
+                    }
+                    Ok(_) => {}
+                    Err(unreadable) => page.unreadable.push(unreadable),
+                }
+            }
+            if !more {
+                return Ok(page);
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl AuditStore for SqlAuditStore {
     async fn append(&self, event: &AuditEvent) -> anyhow::Result<()> {
@@ -339,54 +481,15 @@ impl AuditStore for SqlAuditStore {
         before: Option<&AuditEventId>,
         limit: NonZeroUsize,
     ) -> anyhow::Result<AuditPage> {
-        let mut page = AuditPage::default();
-        let mut cursor = before.map(|id| id.as_str().to_string());
-        loop {
-            let remaining = limit.get().saturating_sub(page.items.len());
-            // One row past the page says whether another page follows.
-            let (sql, params) = listing(
-                filter,
-                cursor.as_deref(),
-                i64::try_from(remaining.saturating_add(1))?,
-            );
-            let rows: Vec<(String, String)> = self
-                .db
-                .fetch_all("list_audit_events", || {
-                    params.iter().fold(
-                        sqlx::query_as(AssertSqlSafe(sql.clone())),
-                        |query, param| match param {
-                            Param::Text(value) => query.bind(value.as_str()),
-                            Param::Texts(values) => query.bind(values.as_slice()),
-                            Param::Int(value) => query.bind(*value),
-                        },
-                    )
-                })
-                .await?;
-            let mut rows = rows;
-            let more = rows.len() > remaining;
-            rows.truncate(remaining);
-            for (event_id, body) in rows {
-                match serde_json::from_str::<StoredEvent>(&body).map(AuditEvent::from) {
-                    Ok(event) if event.event_id.as_str() == event_id => page.items.push(event),
-                    Ok(_) => page.unreadable.push(UnreadableObjectError {
-                        key: EVENTS.report_key(&event_id),
-                        reason: "the body names another event".into(),
-                    }),
-                    Err(e) => page.unreadable.push(UnreadableObjectError {
-                        key: EVENTS.report_key(&event_id),
-                        reason: e.to_string(),
-                    }),
-                }
-                cursor = Some(event_id);
-            }
-            if !more {
-                return Ok(page);
-            }
-            if page.items.len() == limit.get() {
-                page.resume_after = cursor.map(AuditEventId::try_new).transpose()?;
-                return Ok(page);
-            }
-        }
+        self.paged(
+            "list_audit_events",
+            before,
+            limit,
+            // Reapplying the audit migration can leave valid bodies untagged.
+            |action| filter.admits_action(action),
+            |cursor, rows| listing(filter, cursor, rows),
+        )
+        .await
     }
 
     async fn prune_before(&self, cutoff: Timestamp) -> anyhow::Result<u64> {
@@ -420,6 +523,68 @@ impl AuditStore for SqlAuditStore {
             })
             .await?;
         Ok(u64::try_from(count)?)
+    }
+
+    async fn list_session_requests(
+        &self,
+        filter: &SessionFilter,
+        before: Option<&AuditEventId>,
+        limit: NonZeroUsize,
+    ) -> anyhow::Result<AuditPage> {
+        self.paged(
+            "list_session_requests",
+            before,
+            limit,
+            |_| true,
+            |cursor, rows| session_listing(filter, cursor, rows),
+        )
+        .await
+    }
+
+    async fn session_events(&self, job_ids: &[JobId]) -> anyhow::Result<Vec<AuditEvent>> {
+        self.session_entries(job_ids, &SESSION_ACTIONS).await
+    }
+
+    async fn session_updates(&self, job_ids: &[JobId]) -> anyhow::Result<Vec<AuditEvent>> {
+        self.session_entries(job_ids, &SESSION_UPDATE_ACTIONS).await
+    }
+}
+
+impl SqlAuditStore {
+    async fn session_entries(
+        &self,
+        job_ids: &[JobId],
+        actions: &[&str],
+    ) -> anyhow::Result<Vec<AuditEvent>> {
+        if job_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let jobs: Vec<&str> = job_ids.iter().map(JobId::as_str).collect();
+        let rows: Vec<(String, String)> = self
+            .db
+            .fetch_all("list_session_events", || {
+                sqlx::query_as(
+                    "SELECT e.event_id, e.body FROM audit_event_records r
+                     JOIN audit_events e ON e.event_id = r.event_id
+                     WHERE r.record_type = 'job' AND r.record_id = ANY($1)
+                       AND e.action_type = ANY($2)
+                     ORDER BY e.event_id",
+                )
+                .bind(jobs.as_slice())
+                .bind(actions)
+            })
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                read_row(row)
+                    .inspect_err(|unreadable| {
+                        tracing::warn!(key = %unreadable.key, reason = %unreadable.reason,
+                            "audit: skipped an unreadable session entry");
+                    })
+                    .ok()
+            })
+            .collect())
     }
 }
 
@@ -770,6 +935,27 @@ mod tests {
         pipette_store_testkit::assert_audit_store_contract(&store).await
     }
 
+    #[tokio::test]
+    async fn meets_the_session_listing_contract() -> anyhow::Result<()> {
+        let test_db = crate::testing::test_db_or_skip!();
+        let store = SqlAuditStore::new(test_db.db().clone());
+        pipette_store_testkit::assert_session_listing_contract(&store).await
+    }
+
+    /// Each action kind the store writes is the one the session queries read.
+    #[tokio::test]
+    async fn an_append_writes_the_action_kind() -> anyhow::Result<()> {
+        let test_db = crate::testing::test_db_or_skip!();
+        let db = test_db.db();
+        let store = SqlAuditStore::new(db.clone());
+        store.append(&stored_event()?).await?;
+        let kind: Option<String> = sqlx::query_scalar("SELECT action_type FROM audit_events")
+            .fetch_one(db.pool())
+            .await?;
+        assert_eq!(kind.as_deref(), Some("http"));
+        Ok(())
+    }
+
     /// A pruned event takes its organization and record rows with it.
     #[tokio::test]
     async fn a_prune_leaves_no_index_rows() -> anyhow::Result<()> {
@@ -811,6 +997,7 @@ mod tests {
             record: record
                 .then(|| OrgId::try_new("org_a").map(|org_id| AuditTarget::Org { org_id }))
                 .transpose()?,
+            ..AuditFilter::default()
         };
         let (sql, params) = listing(&filter, before, 5);
         assert_eq!(params.len(), placeholders, "{sql}");
@@ -818,6 +1005,149 @@ mod tests {
         let past = format!("${}", placeholders + 1);
         assert!(sql.contains(&last) && !sql.contains(&past), "{sql}");
         assert_eq!(sql.matches("UNION ALL").count(), unions, "{sql}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_history_uses_the_partial_index_in_a_generic_plan() -> anyhow::Result<()> {
+        let test_db = crate::testing::test_db_or_skip!();
+        let mut tx = test_db.db().begin().await?;
+        sqlx::query(
+            "INSERT INTO audit_events (event_id, at, outcome, actor_type, action_type, body)
+             SELECT 'audit_' || n, now(), 'succeeded', 'user',
+                    CASE WHEN n <= 10 THEN 'session_requested' ELSE 'http' END, '{}'
+             FROM generate_series(1, 10000) AS events(n)",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("ANALYZE audit_events")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SET LOCAL plan_cache_mode = force_generic_plan")
+            .execute(&mut *tx)
+            .await?;
+
+        let (sql, params) = session_listing(&SessionFilter::default(), None, 50);
+        let [Param::Int(50)] = params.as_slice() else {
+            anyhow::bail!("expected only the page size parameter");
+        };
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "PREPARE session_history_page (bigint) AS {sql}"
+        )))
+        .execute(&mut *tx)
+        .await?;
+        let plan: Vec<String> = sqlx::query_scalar("EXPLAIN EXECUTE session_history_page(50)")
+            .fetch_all(&mut *tx)
+            .await?;
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("audit_events_session_requested")),
+            "{plan:?}"
+        );
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reapplying_migration_0057_restores_session_history() -> anyhow::Result<()> {
+        use pipette_core::audit::new_event;
+        use pipette_plan_types::SessionEndCause;
+
+        let Some(test_db) = crate::scratch::TestDb::unmigrated().await? else {
+            return Ok(());
+        };
+        let db = test_db.db();
+        crate::migrate(db, Some(57), false).await?;
+        let store = SqlAuditStore::new(db.clone());
+        let job_id = JobId::try_new("job-retained")?;
+        let plan_id = PlanId::try_new("plan-retained")?;
+        let user_id = UserId::try_new(USER)?;
+        let client_id = ClientId::try_new("ev1_retained")?;
+        let actor = AuditActor::Client {
+            client_id: client_id.clone(),
+        };
+        let actions = [
+            AuditAction::SessionRequested {
+                plan_id: plan_id.clone(),
+                job_id: job_id.clone(),
+                user_id,
+                client_id,
+                max_duration: 60_u64.try_into()?,
+            },
+            AuditAction::SessionStarted {
+                plan_id: plan_id.clone(),
+                job_id: job_id.clone(),
+                leased_at: Timestamp::now(),
+            },
+            AuditAction::SessionEnded {
+                plan_id,
+                job_id: job_id.clone(),
+                cause: SessionEndCause::Exited,
+                duration_secs: Some(30),
+            },
+        ];
+        let mut retained = Vec::new();
+        for action in actions {
+            let mut event = new_event(actor.clone(), action, AuditOutcome::Succeeded);
+            event.targets.insert(AuditTarget::Job {
+                job_id: job_id.clone(),
+            });
+            store.append(&event).await?;
+            retained.push(event);
+        }
+        let moved_down = crate::migrate(db, Some(56), false).await?;
+        assert!(moved_down.reverted.contains(&57));
+
+        // Old writes can have a second event with the same lifecycle kind.
+        let ended = retained.last().context("an Ended event")?;
+        sqlx::query(
+            "INSERT INTO audit_events (event_id, at, outcome, actor_type, body)
+             SELECT 'audit_retained_duplicate', at, outcome, actor_type,
+                    jsonb_set(body::jsonb, '{event_id}', to_jsonb('audit_retained_duplicate'::text))::text
+             FROM audit_events WHERE event_id = $1",
+        )
+        .bind(ended.event_id.as_str())
+        .execute(db.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO audit_event_records (record_type, record_id, event_id)
+             VALUES ('job', $1, 'audit_retained_duplicate')",
+        )
+        .bind(job_id.as_str())
+        .execute(db.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO audit_events (event_id, at, outcome, actor_type, body)
+             VALUES ('audit_broken', now(), 'succeeded', 'user', 'not json')",
+        )
+        .execute(db.pool())
+        .await?;
+
+        let moved_up = crate::migrate(db, Some(57), false).await?;
+        assert_eq!(moved_up.applied, [57]);
+        assert_eq!(
+            store.session_events(std::slice::from_ref(&job_id)).await?,
+            retained
+        );
+        let requests = store
+            .list_session_requests(&SessionFilter::default(), None, TEST_LIST_LIMIT)
+            .await?;
+        assert_eq!(requests.items, retained[..1]);
+        let indexed: Vec<(String, String)> = sqlx::query_as(
+            "SELECT action_type, session_job_id FROM audit_events
+             WHERE action_type IS NOT NULL ORDER BY event_id",
+        )
+        .fetch_all(db.pool())
+        .await?;
+        let expected: Vec<_> = retained
+            .iter()
+            .map(|event| (event.action.kind().to_string(), job_id.to_string()))
+            .collect();
+        assert_eq!(indexed, expected);
+        let raw_count: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_events")
+            .fetch_one(db.pool())
+            .await?;
+        assert_eq!(raw_count, 5);
         Ok(())
     }
 

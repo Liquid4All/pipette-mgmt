@@ -45,6 +45,7 @@ hex.workspace = true
 nutype.workspace = true
 parquet.workspace = true
 regex.workspace = true
+rustix.workspace = true
 serde.workspace = true
 # A catalog entry is parsed as the client's type for its kind, which tolerates
 # unknown keys; this finds a top-level one so the entry can be refused.

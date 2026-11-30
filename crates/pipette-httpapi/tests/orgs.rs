@@ -222,37 +222,65 @@ async fn an_unaffiliated_reader_reads_every_organization_as_absent() -> anyhow::
     Ok(())
 }
 
-/// The rows are whole client records, key material included; `read_orgs`
-/// promises a roster of people, not the fleet's hardware.
+/// The inventory returns client records with public keys and requires
+/// `read_clients`. With `read_clients` alone, the caller can list devices in
+/// its own organization and receives `404` for other organizations.
 #[tokio::test]
-async fn the_device_inventory_needs_a_fleet_grant_as_well() -> anyhow::Result<()> {
+async fn the_device_inventory_needs_a_fleet_grant() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     setup_benchmarks(dir.path())?;
     let state = make_state(dir.path()).await?;
     let manager = manager(&state).await?;
     let org_id = create_org(&state, &manager, "acme").await?;
-    let uri = format!("/api/v1/orgs/{org_id}/clients");
-
-    // Administers the roster, holds no fleet grant.
+    let rival = create_org(&state, &manager, "rival").await?;
     let roster_only = registered_user(&state, &[UserPermission::ManageOrgs]).await?;
-    let (key, user_id, key_id) = &roster_only;
-    let resp = authed_user_get(&state, key, user_id, key_id, &uri).await?;
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    assert!(
-        json_str(&body_json(resp).await?, "error")?.contains("read_clients"),
-        "the refusal must name the grant that is missing"
-    );
-
-    // Reads the fleet, holds no roster grant: refused on the other side.
     let fleet_only = registered_user(&state, &[UserPermission::ReadClients]).await?;
-    let (key, user_id, key_id) = &fleet_only;
-    let resp = authed_user_get(&state, key, user_id, key_id, &uri).await?;
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    join(&state, &fleet_only.1, &org_id).await?;
 
-    // Both, so the filter and the rows are each accounted for.
-    let (key, user_id, key_id) = &manager;
-    let resp = authed_user_get(&state, key, user_id, key_id, &uri).await?;
-    assert_eq!(resp.status(), StatusCode::OK);
+    for (case, (key, user_id, key_id), target, expected_status, missing_permission) in [
+        (
+            "roster administrator without fleet access",
+            &roster_only,
+            &org_id,
+            StatusCode::FORBIDDEN,
+            Some("read_clients"),
+        ),
+        (
+            "fleet reader in its own organization",
+            &fleet_only,
+            &org_id,
+            StatusCode::OK,
+            None,
+        ),
+        (
+            "fleet reader in another organization",
+            &fleet_only,
+            &rival,
+            StatusCode::NOT_FOUND,
+            None,
+        ),
+        (
+            "server-wide device administrator",
+            &manager,
+            &org_id,
+            StatusCode::OK,
+            None,
+        ),
+    ] {
+        let uri = format!("/api/v1/orgs/{target}/clients");
+        let resp = authed_user_get(&state, key, user_id, key_id, &uri)
+            .await
+            .with_context(|| case.to_owned())?;
+        assert_eq!(resp.status(), expected_status, "{case}");
+        if let Some(permission) = missing_permission {
+            let body = body_json(resp).await.with_context(|| case.to_owned())?;
+            let error = json_str(&body, "error").with_context(|| case.to_owned())?;
+            assert!(
+                error.contains(permission),
+                "{case} should name {permission}: {error}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1692,8 +1720,9 @@ async fn test_the_fleet_narrows_to_owned_or_unclaimed_devices() -> anyhow::Resul
     Ok(())
 }
 
-/// `org_id` takes the organization's roster read: `404` outside it, as
-/// `GET /api/v1/orgs/{org_id}/clients` answers.
+/// The `org_id` filter uses the same organization scope as
+/// `GET /api/v1/orgs/{org_id}/clients`. The endpoint returns `404` for
+/// organizations outside that scope.
 #[tokio::test]
 async fn test_the_fleet_narrows_to_an_organizations_devices() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -1773,10 +1802,14 @@ async fn test_the_fleet_narrows_to_an_organizations_devices() -> anyhow::Result<
             signed_empty(&state, &member, "GET", &format!("/api/v1/clients?{query}")).await?;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{query}");
     }
-    // The fleet read alone does not reach the roster the filter is made of.
+    join(&state, &fleet_only.1, &acme).await?;
+    assert_eq!(
+        narrowed_ids(&state, &fleet_only, &format!("org_id={acme}")).await?,
+        acme_owns
+    );
     for query in [
-        format!("org_id={acme}"),
-        format!("org_id={acme}&any_of=gpu:a17pro"),
+        format!("org_id={rival}"),
+        format!("org_id={rival}&any_of=gpu:a17pro"),
     ] {
         let resp = signed_empty(
             &state,
@@ -1785,7 +1818,7 @@ async fn test_the_fleet_narrows_to_an_organizations_devices() -> anyhow::Result<
             &format!("/api/v1/clients?{query}"),
         )
         .await?;
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{query}");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{query}");
     }
     Ok(())
 }

@@ -8,8 +8,8 @@ use axum::{Json, Router};
 use tracing::Instrument;
 
 use pipette_plan_types::UserPermission::{
-    CancelPlans, EditAnyCatalog, EditCatalog, ManageAnyOrgs, ManageClients, ManageOrgs,
-    ReadAnyPlans, ReadClients, ReadOrgs, ReadPlans, SubmitPlans,
+    CancelAnySessions, CancelPlans, EditAnyCatalog, EditCatalog, ManageAnyOrgs, ManageClients,
+    ManageOrgs, OpenSessions, ReadAnyPlans, ReadClients, ReadOrgs, ReadPlans, SubmitPlans,
 };
 use pipette_plan_types::{ErrorBody, LogoUri};
 
@@ -31,8 +31,6 @@ pub(crate) const ADMINISTER_CAMPAIGN: Gate = AnyOf(
     &[SubmitPlans, ManageOrgs],
     "campaigns need submit_plans to own one, or manage_orgs to administer your organization's",
 );
-/// An organization's devices are its roster and the fleet at once.
-pub(crate) const READ_ORG_DEVICES: Gate = AllOf(&[ReadOrgs, ReadClients]);
 /// The policy preview and the re-run results read the members' plans, and
 /// the failed check counts device failures, which only `read_clients`
 /// discloses.
@@ -41,6 +39,14 @@ pub(crate) const PREVIEW_POLICIES: Gate = AllOf(&[ReadPlans, ReadClients]);
 /// `may`, so they are named once.
 pub(crate) const READ_FLEET: Gate = Needs(ReadClients);
 pub(crate) const FILE_PLANS: Gate = Needs(SubmitPlans);
+pub(crate) const READ_SESSION: Gate = AnyOf(
+    &[OpenSessions, ReadPlans],
+    "reading a session needs open_sessions for your own, or read_plans",
+);
+pub(crate) const CANCEL_SESSION: Gate = AnyOf(
+    &[OpenSessions, CancelAnySessions],
+    "cancelling a session needs open_sessions for your own, or cancel_any_sessions",
+);
 pub(crate) const CREATE_ORGS: Gate = Needs(ManageAnyOrgs);
 pub(crate) const EDIT_ORG_CATALOG: Gate = AnyOf(
     &[EditCatalog, EditAnyCatalog],
@@ -57,6 +63,14 @@ async fn no_store(mut response: Response) -> Response {
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-store"),
+    );
+    response
+}
+
+async fn revalidate_private_catalog(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache"),
     );
     response
 }
@@ -144,6 +158,7 @@ fn client_protocol(router: Router<AppState>, submission_body_limit: usize) -> Ro
         .route(
             "/benchmarks",
             get(client::benchmarks::list_benchmarks)
+                .layer(map_response(revalidate_private_catalog))
                 .post(client::benchmarks::submissions::submit_benchmark)
                 .layer(DefaultBodyLimit::max(submission_body_limit)),
         )
@@ -154,20 +169,22 @@ fn client_protocol(router: Router<AppState>, submission_body_limit: usize) -> Ro
         )
         .route(
             "/benchmarks/{benchmark_id}",
-            get(client::benchmarks::get_benchmark),
+            get(client::benchmarks::get_benchmark).layer(map_response(revalidate_private_catalog)),
         )
         // The same catalog, each entry reduced to the `benchmark_type` +
         // `benchmark_params` pair a submission declares.
         .route(
             "/api/v2/benchmarks",
-            get(client::benchmarks::list_benchmarks_v2),
+            get(client::benchmarks::list_benchmarks_v2)
+                .layer(map_response(revalidate_private_catalog)),
         )
         .route(
             "/api/v2/benchmarks/{benchmark_id}",
-            get(client::benchmarks::get_benchmark_v2),
+            get(client::benchmarks::get_benchmark_v2)
+                .layer(map_response(revalidate_private_catalog)),
         )
         // A benchmark's corpus, served from the cache while its upstream probe
-        // backs it (`docs/design/vl-spec-decode-dataset-delivery.md`).
+        // backs it (`docs/dataset-delivery.md`).
         .route(
             "/datasets/{benchmark_id}",
             get(client::datasets::get_dataset),
@@ -181,6 +198,7 @@ fn client_protocol(router: Router<AppState>, submission_body_limit: usize) -> Ro
         .route("/plans/claim", post(client::plans::claim))
         .route("/plans/{job_id}/heartbeat", put(client::plans::heartbeat))
         .route("/plans/{job_id}/reclaim", post(client::plans::reclaim))
+        .route("/plans/{job_id}/ready", put(client::plans::report_ready))
         // A vault record and its bytes, at the address a plan's artifact URL
         // names, for a device or an account ([`crate::vault_access`]).
         .route(
@@ -359,7 +377,7 @@ fn operator_api(router: Router<AppState>, plan_body_limit: usize) -> Router<AppS
         // One call hands a set of devices over, as onboarding a rack wants.
         .route(
             "/api/v1/orgs/{org_id}/clients",
-            get(gate(READ_ORG_DEVICES, api_v1::orgs::list_org_clients)).put(gate(
+            get(gate(READ_FLEET, api_v1::orgs::list_org_clients)).put(gate(
                 Needs(ManageClients),
                 api_v1::orgs::assign_clients_to_org,
             )),
@@ -515,6 +533,26 @@ fn operator_api(router: Router<AppState>, plan_body_limit: usize) -> Router<AppS
                 Needs(ManageOrgs),
                 api_v1::model_params::delete_model_params,
             )),
+        )
+        // ── sessions ────────────────────────────────────────────────────────
+        //
+        // A session is a plan of one job, filed into the session campaign of
+        // the account. `open_any_sessions` implies `open_sessions`. The
+        // session history names devices, so it is a fleet read.
+        .route(
+            "/api/v1/sessions",
+            get(gate(READ_FLEET, api_v1::sessions::list_sessions))
+                .post(gate(Needs(OpenSessions), api_v1::sessions::open_session)),
+        )
+        // The filer reads the session, and so does an account that reads the
+        // plan. The filer cancels the session, and so does `cancel_any_sessions`.
+        .route(
+            "/api/v1/sessions/{plan_id}",
+            get(gate(READ_SESSION, api_v1::sessions::get_session)),
+        )
+        .route(
+            "/api/v1/sessions/{plan_id}/cancel",
+            post(gate(CANCEL_SESSION, api_v1::sessions::cancel_session)),
         )
         // ── campaigns ───────────────────────────────────────────────────────
         //

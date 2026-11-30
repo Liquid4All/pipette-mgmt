@@ -22,6 +22,7 @@ use pipette_store::{
 
 use crate::db::SqlDatabase;
 use crate::retry::retry;
+use crate::session_audit::{self, SessionSubmission};
 
 const REPAIR_MIN_AGE: Duration = Duration::from_secs(15 * 60);
 const REPAIR_PAGE: i64 = 500;
@@ -83,18 +84,31 @@ impl SqlSubmissionStore {
     /// Commit the marker and row deletion before any object operation. Give
     /// the generation and the deleted row. A row whose outcome does not parse
     /// is dropped, and the repair pass rebuilds it.
-    async fn invalidate(&self, job_id: &JobId) -> anyhow::Result<(i64, Option<OutcomeRow>)> {
+    async fn invalidate(
+        &self,
+        job_id: &JobId,
+        session: Option<&SessionSubmission>,
+    ) -> anyhow::Result<(i64, Option<OutcomeRow>)> {
         retry("invalidate_outcome", || {
             Box::pin(async {
                 let mut tx = self.db.begin().await?;
+                let lease_expiry = if let Some(session) = session {
+                    session_audit::lock_submission(&mut tx, job_id, session).await?
+                } else {
+                    None
+                };
                 let (generation,): (i64,) = sqlx::query_as(
-                    "INSERT INTO submission_outcome_repairs (job_id, generation, pending)
-                 VALUES ($1, 1, true) ON CONFLICT (job_id) DO UPDATE
+                    "INSERT INTO submission_outcome_repairs
+                         (job_id, generation, pending, session_lease_expiry)
+                 VALUES ($1, 1, true, $2) ON CONFLICT (job_id) DO UPDATE
                  SET generation = submission_outcome_repairs.generation + 1,
-                     pending = true, updated_at = now()
+                     pending = true, updated_at = now(),
+                     session_lease_expiry = COALESCE(EXCLUDED.session_lease_expiry,
+                                                   submission_outcome_repairs.session_lease_expiry)
                  RETURNING generation",
                 )
                 .bind(job_id.as_str())
+                .bind(lease_expiry)
                 .fetch_one(&mut *tx)
                 .await?;
                 let old: Option<(String, Option<Vec<String>>)> = sqlx::query_as(
@@ -118,21 +132,27 @@ impl SqlSubmissionStore {
         generation: i64,
         row: Option<OutcomeRow>,
         publisher: Publisher,
+        session: Option<&SessionSubmission>,
     ) -> anyhow::Result<bool> {
         retry("publish_outcome", || {
             Box::pin(async {
                 let mut tx = self.db.begin().await?;
-                let matched: Option<(i64,)> = sqlx::query_as(
+                let matched: Option<(Option<jiff_sqlx::Timestamp>,)> = sqlx::query_as(
                     "UPDATE submission_outcome_repairs SET pending = false, updated_at = now()
                  WHERE job_id = $1 AND generation = $2 AND ($3 = false OR pending)
-                 RETURNING generation",
+                 RETURNING session_lease_expiry",
                 )
                 .bind(job_id.as_str())
                 .bind(generation)
                 .bind(publisher == Publisher::Repair)
                 .fetch_optional(&mut *tx)
                 .await?;
-                if matched.is_some() {
+                if let Some((lease_expiry,)) = matched {
+                    if let Some(session) = session {
+                        session
+                            .append_ended(&mut tx, job_id, lease_expiry.map(|at| at.to_jiff()))
+                            .await?;
+                    }
                     if let Some((outcome, flags)) = &row {
                         sqlx::query(
                             "INSERT INTO submission_outcomes (job_id, outcome, run_flags)
@@ -172,7 +192,7 @@ impl SqlSubmissionStore {
     async fn put_back(&self, job_id: &JobId, generation: i64, old: Option<OutcomeRow>) {
         let Some(old) = old else { return };
         if let Err(e) = self
-            .publish(job_id, generation, Some(old), Publisher::Repair)
+            .publish(job_id, generation, Some(old), Publisher::Repair, None)
             .await
         {
             tracing::warn!(job_id = %job_id, generation, error = %e,
@@ -187,9 +207,12 @@ impl SqlSubmissionStore {
         &self,
         job_id: &JobId,
         body: &serde_json::Value,
+        reserve_session: bool,
         write: impl Future<Output = anyhow::Result<()>> + Send + 'static,
     ) -> anyhow::Result<()> {
-        let (generation, _) = self.invalidate(job_id).await?;
+        let session = SessionSubmission::of(body)?;
+        let reservation = session.as_ref().filter(|_| reserve_session);
+        let (generation, _) = self.invalidate(job_id, reservation).await?;
         let store = self.clone();
         let job_id = job_id.clone();
         let row = outcome_row(body);
@@ -201,7 +224,13 @@ impl SqlSubmissionStore {
                     "body write stopped before publishing its outcome")
             })?;
             let published = store
-                .publish(&job_id, generation, Some(row), Publisher::Writer)
+                .publish(
+                    &job_id,
+                    generation,
+                    Some(row),
+                    Publisher::Writer,
+                    session.as_ref(),
+                )
                 .await
                 .inspect_err(|e| {
                     tracing::warn!(job_id = %job_id, generation, error = %e,
@@ -367,9 +396,28 @@ impl SqlSubmissionStore {
                 }
             }
             let row = record.as_ref().map(|record| outcome_row(&record.body));
+            let session = match record
+                .as_ref()
+                .map(|record| SessionSubmission::of(&record.body))
+                .transpose()
+            {
+                Ok(session) => session.flatten(),
+                Err(e) => {
+                    report.failed += 1;
+                    tracing::warn!(job_id = %job_id, error = %e, "outcome repair cannot read the session submission");
+                    self.defer(job_id.as_str(), generation).await;
+                    continue;
+                }
+            };
             let label = row.as_ref().map(|(outcome, _)| outcome.label());
             match self
-                .publish(&job_id, generation, row, Publisher::Repair)
+                .publish(
+                    &job_id,
+                    generation,
+                    row,
+                    Publisher::Repair,
+                    session.as_ref(),
+                )
                 .await
             {
                 Ok(true) => {
@@ -426,7 +474,7 @@ impl SubmissionStore for SqlSubmissionStore {
         let records = Arc::clone(&self.records);
         let id = job_id.clone();
         let body_owned = body.clone();
-        self.replace(job_id, body, async move {
+        self.replace(job_id, body, true, async move {
             records.write_incoming(&id, &body_owned).await
         })
         .await
@@ -437,7 +485,8 @@ impl SubmissionStore for SqlSubmissionStore {
         job_id: &JobId,
         body: &serde_json::Value,
     ) -> anyhow::Result<CreateOutcome> {
-        let (generation, old) = self.invalidate(job_id).await?;
+        let session = SessionSubmission::of(body)?;
+        let (generation, old) = self.invalidate(job_id, session.as_ref()).await?;
         let store = self.clone();
         let job_id = job_id.clone();
         let body = body.clone();
@@ -461,6 +510,7 @@ impl SubmissionStore for SqlSubmissionStore {
                             generation,
                             Some(outcome_row(&body)),
                             Publisher::Writer,
+                            session.as_ref(),
                         )
                         .await
                         .inspect_err(|e| {
@@ -488,7 +538,7 @@ impl SubmissionStore for SqlSubmissionStore {
         let records = Arc::clone(&self.records);
         let id = job_id.clone();
         let body_owned = body.clone();
-        self.replace(job_id, body, async move {
+        self.replace(job_id, body, false, async move {
             records.write_processed(&id, &body_owned).await
         })
         .await
@@ -731,12 +781,18 @@ impl SubmissionStore for SqlSubmissionStore {
 mod tests {
     use std::collections::{BTreeSet, HashSet};
 
+    use jiff::Timestamp;
+    use jiff_sqlx::ToSqlx;
     use rstest::rstest;
     use serde_json::json;
 
+    use pipette_core::audit::{host_actor, new_event};
+    use pipette_plan_types::{AuditAction, AuditOutcome, PlanId, SessionEndCause, UserId};
+    use pipette_store::AuditStore;
     use pipette_store_fs::LocalFsSubmissionStore;
 
     use super::*;
+    use crate::audit::SqlAuditStore;
     use crate::scratch::TestDb;
     use crate::testing::stored_outcome;
 
@@ -750,6 +806,123 @@ mod tests {
             SqlSubmissionStore::new(test_db.db().clone(), Arc::clone(&records)),
             records,
         )
+    }
+
+    #[rstest]
+    #[case::concurrent_results(false, SessionEndCause::HardLimit, 61)]
+    #[case::recover_lost_lease(true, SessionEndCause::LeaseLost, 80)]
+    #[tokio::test]
+    async fn session_submission_audit_survives_collisions_and_repair(
+        #[case] repair: bool,
+        #[case] cause: SessionEndCause,
+        #[case] duration: u64,
+    ) -> anyhow::Result<()> {
+        let test_db = crate::testing::test_db_or_skip!();
+        let db = test_db.db();
+        let dir = tempfile::tempdir()?;
+        let (store, records) = store_over(&test_db, dir.path());
+        let log = SqlAuditStore::new(db.clone());
+        let job_id = JobId::try_new("job-session")?;
+        let plan_id = PlanId::try_new("plan-session")?;
+        let client_id = ClientId::try_new("ev1_device")?;
+        let user_id = UserId::try_new("user_0195c3e2-a4f3-7b8c-9d1e-2f3a4b5c6d7e")?;
+        let leased_at: Timestamp = "2026-01-01T00:00:00Z".parse()?;
+        let lease_expiry: Timestamp = "2026-01-01T00:01:20Z".parse()?;
+        let request = new_event(
+            host_actor(),
+            AuditAction::SessionRequested {
+                plan_id,
+                job_id: job_id.clone(),
+                user_id,
+                client_id: client_id.clone(),
+                max_duration: 60_u64.try_into()?,
+            },
+            AuditOutcome::Succeeded,
+        );
+        let mut tx = db.begin().await?;
+        session_audit::append_requested(&mut tx, &request).await?;
+        session_audit::append_started(&mut tx, &job_id, &client_id, leased_at).await?;
+        sqlx::query(
+            "INSERT INTO queue_jobs (job_id, body, leased_by, lease_expiry, leased_at, revision)
+             VALUES ($1, $2, $3, $4, $5, 1)",
+        )
+        .bind(job_id.as_str())
+        .bind(r#"{"spec":{"benchmark":"session","max_duration":60}}"#)
+        .bind(client_id.as_str())
+        .bind(lease_expiry.to_sqlx())
+        .bind(leased_at.to_sqlx())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        if repair {
+            let body = json!({
+                "job_id": job_id,
+                "benchmark_type": "session",
+                "message_type": "failure",
+                "failure_source": "lease_lost",
+                "client_id": "system",
+                "submitted_at": "2026-01-01T00:05:00Z",
+            });
+            let submission = SessionSubmission::of(&body)?.context("session submission")?;
+            store.invalidate(&job_id, Some(&submission)).await?;
+            records.write_incoming(&job_id, &body).await?;
+            sqlx::query("DELETE FROM queue_jobs WHERE job_id = $1")
+                .bind(job_id.as_str())
+                .execute(db.pool())
+                .await?;
+            assert_eq!(
+                log.session_events(std::slice::from_ref(&job_id))
+                    .await?
+                    .len(),
+                2
+            );
+            assert_eq!(
+                store
+                    .repair_outcomes_with(Duration::ZERO, 1)
+                    .await?
+                    .repaired,
+                1
+            );
+            assert_eq!(
+                store
+                    .repair_outcomes_with(Duration::ZERO, 1)
+                    .await?
+                    .attempted,
+                0
+            );
+        } else {
+            let body = json!({
+                "job_id": job_id,
+                "benchmark_type": "session",
+                "message_type": "success",
+                "client_id": client_id,
+                "submitted_at": "2026-01-01T00:01:01Z",
+            });
+            let (first, second) = tokio::join!(
+                store.write_incoming(&job_id, &body),
+                store.write_incoming(&job_id, &body),
+            );
+            assert_ne!(
+                first.is_ok(),
+                second.is_ok(),
+                "first: {first:?}, second: {second:?}"
+            );
+        }
+        let events = log.session_events(std::slice::from_ref(&job_id)).await?;
+        let [_, _, ended] = events.as_slice() else {
+            anyhow::bail!("expected one event per transition, got {events:?}");
+        };
+        assert_eq!(
+            ended.action,
+            AuditAction::SessionEnded {
+                plan_id: PlanId::try_new("plan-session")?,
+                job_id,
+                cause,
+                duration_secs: Some(duration),
+            },
+        );
+        Ok(())
     }
 
     async fn put_row(db: &SqlDatabase, job_id: &JobId, outcome: &str) -> anyhow::Result<()> {
@@ -1052,7 +1225,7 @@ mod tests {
                     if let Some(body) = body {
                         records.write_processed(&job_id, body).await?;
                     }
-                    writer.invalidate(&job_id).await?;
+                    writer.invalidate(&job_id, None).await?;
                     readable.insert(job_id);
                 }
                 Seed::Nothing => {}
@@ -1338,7 +1511,7 @@ mod tests {
         let indexed = JobId::try_new("job-indexed")?;
         store.write_incoming(&indexed, &failure()).await?;
         let pending = JobId::try_new("job-pending")?;
-        store.invalidate(&pending).await?;
+        store.invalidate(&pending, None).await?;
         let missed = JobId::try_new("job-missed")?;
         std::fs::create_dir_all(dir.path().join("score-queue"))?;
         std::fs::write(dir.path().join("score-queue/to_do"), b"not a directory")?;
@@ -1424,7 +1597,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let (store, records) = store_over(&test_db, dir.path());
         let id = JobId::try_new("job-repair")?;
-        let (generation, _) = store.invalidate(&id).await?;
+        let (generation, _) = store.invalidate(&id, None).await?;
         if let Some(body) = &body {
             records.write_incoming(&id, body).await?;
         }
@@ -1451,7 +1624,7 @@ mod tests {
         let (store, records) = store_over(&test_db, dir.path());
         let id = JobId::try_new("job-unreadable-repair")?;
         records.write_processed(&id, &failure()).await?;
-        store.invalidate(&id).await?;
+        store.invalidate(&id, None).await?;
         std::fs::write(
             dir.path().join(format!("processed/{id}.json.gz")),
             "not gzip",
@@ -1629,7 +1802,7 @@ mod tests {
         let db = test_db.db();
         let store = SqlSubmissionStore::new(db.clone(), Arc::new(MovingRecord { found }));
         let id = JobId::try_new("job-moving")?;
-        store.invalidate(&id).await?;
+        store.invalidate(&id, None).await?;
 
         assert_eq!(
             repair_now(&store).await?,
@@ -1660,7 +1833,7 @@ mod tests {
         .execute(db.pool())
         .await?;
         let id = JobId::try_new("job-behind-invalid")?;
-        store.invalidate(&id).await?;
+        store.invalidate(&id, None).await?;
         records.write_incoming(&id, &failure()).await?;
 
         assert_eq!(repair_now(&store).await?.failed, 1);
@@ -1676,7 +1849,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let (store, records) = store_over(&test_db, dir.path());
         let id = JobId::try_new("job-pruned-repair")?;
-        let (generation, _) = store.invalidate(&id).await?;
+        let (generation, _) = store.invalidate(&id, None).await?;
         records.write_incoming(&id, &failure()).await?;
         sqlx::query("DELETE FROM submission_outcome_repairs WHERE job_id = $1")
             .bind(id.as_str())
@@ -1689,7 +1862,8 @@ mod tests {
                     &id,
                     generation,
                     Some(outcome_row(&failure())),
-                    Publisher::Writer
+                    Publisher::Writer,
+                    None
                 )
                 .await?
         );
@@ -1705,11 +1879,17 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let (store, _) = store_over(&test_db, dir.path());
         let id = JobId::try_new("job-stale")?;
-        let (old, _) = store.invalidate(&id).await?;
-        let (current, _) = store.invalidate(&id).await?;
+        let (old, _) = store.invalidate(&id, None).await?;
+        let (current, _) = store.invalidate(&id, None).await?;
         assert!(
             !store
-                .publish(&id, old, Some(outcome_row(&failure())), Publisher::Writer)
+                .publish(
+                    &id,
+                    old,
+                    Some(outcome_row(&failure())),
+                    Publisher::Writer,
+                    None
+                )
                 .await?
         );
         assert_eq!(repair_state(db, &id).await?, (current + 1, true));
@@ -1745,7 +1925,7 @@ mod tests {
         let first = JobId::try_new("job-page-1")?;
         let second = JobId::try_new("job-page-2")?;
         for id in [&first, &second] {
-            store.invalidate(id).await?;
+            store.invalidate(id, None).await?;
             records.write_incoming(id, &failure()).await?;
         }
         assert_eq!(
@@ -1760,7 +1940,13 @@ mod tests {
         assert_eq!(repair_now(&store).await?.attempted, 0);
         assert!(
             !store
-                .publish(&first, 1, Some(outcome_row(&failure())), Publisher::Repair)
+                .publish(
+                    &first,
+                    1,
+                    Some(outcome_row(&failure())),
+                    Publisher::Repair,
+                    None
+                )
                 .await?
         );
         assert_eq!(repair_state(db, &first).await?, (1, false));
@@ -1789,7 +1975,7 @@ mod tests {
         let task = tokio::spawn(async move {
             let write_db = task_store.db.clone();
             task_store
-                .replace(&task_id, &body, async move {
+                .replace(&task_id, &body, false, async move {
                     sqlx::query("SELECT 1").execute(write_db.pool()).await?;
                     let _ = entered_tx.send(());
                     let _ = release_rx.await;
@@ -1826,7 +2012,7 @@ mod tests {
             let write_id = task_id.clone();
             let write_body = body.clone();
             task_store
-                .replace(&task_id, &body, async move {
+                .replace(&task_id, &body, false, async move {
                     let _ = entered_tx.send(());
                     release_rx.await?;
                     records.write_incoming(&write_id, &write_body).await
@@ -1883,7 +2069,7 @@ mod tests {
             let write_id = writer_id.clone();
             let write_body = body.clone();
             writer_store
-                .replace(&writer_id, &body, async move {
+                .replace(&writer_id, &body, false, async move {
                     let _ = entered_tx.send(());
                     release_rx.await?;
                     writer_records.write_incoming(&write_id, &write_body).await
@@ -1925,7 +2111,7 @@ mod tests {
             let write_id = first_id.clone();
             let write_body = body.clone();
             first_store
-                .replace(&first_id, &body, async move {
+                .replace(&first_id, &body, false, async move {
                     let _ = entered_tx.send(());
                     release_rx.await?;
                     first_records.write_incoming(&write_id, &write_body).await

@@ -114,7 +114,7 @@
     await readPreview(true);
   };
 
-  const under = $derived(page.data ? ownerBranch(page.data.group.owner, session.known, CAMPAIGN_PAGES) : null);
+  const under = $derived(page.data ? ownerBranch(page.data.group.owner, session.known, CAMPAIGN_PAGES, session.readsRoster) : null);
   const crumb = $derived(under && groupsCrumb(under));
   // Where the delete lands: the Groups tab that lists the group, else the listing it sits under.
   const landing = $derived(crumb?.href ?? under?.href ?? null);

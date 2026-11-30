@@ -13,7 +13,7 @@ use axum::Json;
 use axum::extract::State;
 use jiff::Timestamp;
 
-use pipette_core::benchmark::Benchmark;
+use pipette_core::benchmark::{Benchmark, session_benchmark};
 use pipette_core::plan::PlanSource;
 use pipette_core::user::User;
 use pipette_core::vault::VaultOwner;
@@ -25,13 +25,14 @@ use pipette_pipeline::plan_document::{
 };
 use pipette_pipeline::plan_ingestion::{
     CampaignMembership, IngestContext, IngestError, IngestReport, ModelCheck, PlanSubmission,
-    PreparedJobs, RejectionError, ingest_prepared, prepare_jobs,
+    PreparedJobs, RejectionError, StagedPlan, ingest_prepared, prepare_jobs, stage_session,
 };
 use pipette_pipeline::plan_validation::{IssueSeverity, Stage};
 use pipette_pipeline::vault_check::VaultScope;
 use pipette_pipeline::{org_catalog, plan_document, plan_validation};
 use pipette_plan_types::{
-    BenchmarkId, FleetDetail, NonEmptyTrimmedString, PlanValidation, UserId, UserPermission,
+    BenchmarkId, FleetDetail, NonEmptyTrimmedString, PlanValidation, SessionJob, UserId,
+    UserPermission,
 };
 
 use crate::audit::Audit;
@@ -456,6 +457,27 @@ pub(crate) async fn file_prepared(
         "plan submitted over HTTP",
     );
     Ok(report)
+}
+
+/// Stage the session job as a plan with no document under `membership`.
+/// Attribute the plan to `filer`. The body names no model, so
+/// the ingest imports nothing and checks no model coverage.
+pub(crate) async fn stage_session_job(
+    state: &AppState,
+    filer: &UserId,
+    membership: CampaignMembership,
+    job: SessionJob,
+) -> Result<StagedPlan, AppError> {
+    let session = session_benchmark().map_err(|e| AppError::internal(e.into()))?;
+    let catalogs = IngestCatalogs {
+        benchmarks: HashMap::from([(session.benchmark_id().clone(), session)]),
+        models: None,
+        vault_scope: VaultScope::Org(membership.owner.org_id().clone()),
+    };
+    let context = catalogs.context(state, &state.hf_imports);
+    Ok(stage_session(&context, membership, filer, job)
+        .await
+        .inspect_err(|e| log_rejection(filer, e))?)
 }
 
 /// Log the caller's own rejection in `e`. A store failure becomes a `500`,

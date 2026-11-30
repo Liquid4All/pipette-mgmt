@@ -10,11 +10,7 @@ and generation in `pipette-clients`.
 
 ## What it measures
 
-Precise single-turn instruction following on out-of-distribution constraints
-(counting, formatting, casing, sentence structure, …). Each prompt carries one
-or more verifiable constraints checked by deterministic Python checkers: no
-judge model. It is the upstream `allenai/IFBench` test set, run verbatim with no
-down-selection.
+[pipette-scores datasets.md §5](https://github.com/Liquid4All/pipette-scores/blob/main/packages/pipette-scores/docs/datasets.md#5-ifbench).
 
 ## How it runs
 
@@ -28,13 +24,7 @@ so repeated attempts are independent draws.
 
 ## Scoring
 
-Run in `pipette-scores`:
-
-- Reasoning blocks (`<think>` / `[THINK]`) are stripped before scoring.
-- Degenerate output (empty, all-punctuation, repetition-collapse) is rejected so
-  a non-answer cannot satisfy a constraint vacuously.
-- Each attempt is scored **loose, prompt-level**: a prompt is correct when every
-  constraint passes under any of the 8 upstream loose transformation variants.
+[pipette-scores scoring.md §2](https://github.com/Liquid4All/pipette-scores/blob/main/packages/pipette-scores/docs/scoring.md#2-ifbench).
 
 ## Reported metric
 

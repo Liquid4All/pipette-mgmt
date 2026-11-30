@@ -1,10 +1,10 @@
-# Design: the vault, private artifacts served to one principal
+# The vault: private artifacts served to one principal
 
-Why a customer's own checkpoint reaches a device the way it does. The routes are
-[Vault](../api/vault.md); the keyspaces and the record are
-[storage.md §3.4](../storage.md#34-the-vault); the grants are
-[authentication.md §5.2](../authentication.md#52-the-vocabulary); what ingestion
-checks is [plan-ingestion.md §6.2](../plan-ingestion.md#62-ingestion-time).
+How a customer's own checkpoint reaches a device, and why. The routes are
+[Vault](api/vault.md); the keyspaces and the record are
+[storage.md §3.4](storage.md#34-the-vault); the grants are
+[authentication.md §5.2](authentication.md#52-the-vocabulary); what ingestion
+checks is [plan-ingestion.md §6.2](plan-ingestion.md#62-ingestion-time).
 
 ## The problem
 
@@ -20,7 +20,7 @@ and runtime has a `vault_*` arm with a `principal_id`); the vault serves it.
 
 A client uploads each file through mgmt, by its digest, and then names the plan
 variant the files make up
-([`PUT /api/v1/vault/blobs/{principal_id}/{sha256}`](../api/vault/put_blob.md)).
+([`PUT /api/v1/vault/blobs/{principal_id}/{sha256}`](api/vault/put_blob.md)).
 mgmt keeps a file only as its digest says, under the segment of whoever it is
 for, and writes one **vault resource** per file. A device fetches the bytes
 through mgmt, and gets them only if the device's own owner is the record's
@@ -39,7 +39,7 @@ Four properties follow, and each is the reason for a decision below:
 
 The bytes live under `vault-resources/{principal_id}/blobs/{sha256}` in the
 object store, and the records are rows of the `vault` table in `[database]`
-([storage.md §3.4](../storage.md#34-the-vault)).
+([storage.md §3.4](storage.md#34-the-vault)).
 
 **The record is deliberately not under `vault-resources/`.** A record decides
 who may fetch a blob, so keeping records out of the blob prefix keeps uploading
@@ -54,70 +54,32 @@ is not entitlement. So a file is uploaded for one principal, and a description
 finds its files under its own owner's segment and nowhere else. Knowing a
 digest is not holding the file.
 
-**Checked once is checked for life, because a record is immutable.** A plan
-carries the id in a URL, and a record that could be changed underneath would
-make that URL mean something else later. It would also reopen the forgery
-above, since a hand-off would leave a key under the previous owner's segment.
-Different bytes or a different owner are a new upload under a new id.
-
-**No refusal is an existence oracle.** Every file route checks the caller's
-scope over the principal before the store is touched, so a file under somebody
-else's principal answers the same `403` whether or not it is there.
-
-**A delete takes only the files no remaining record names.** Deleting a record
-revokes every device's access, and a bookkeeping change must not destroy a file
-another record still names.
-
 ## Who may fetch
 
-An organization owns every record. The devices it owns may fetch them, and so
-may its members and `manage_any_orgs`.
+The rules are [Vault: Who may do what](api/vault.md#who-may-do-what). This
+section gives their reasons.
 
 A device holds no user permission, so its entitlement is not a grant but a
 **relation**: `pipette_pipeline::org::owning_org` reads the device's owner at
 fetch time, so a device handed to another organization fetches that
 organization's records from its next request.
 
-An **unowned device reaches nothing**. Registration is open, so a machine that
-registered itself and was never claimed is exactly the identity the vault must
-not serve.
-
-On the operator side there are **no new permission names**
-([Vault: Who may do what](../api/vault.md#who-may-do-what)). New names would have
-left every existing operator granted nothing here until somebody re-granted
-them, for a line the roster vocabulary already draws: a team's resources are
-its members' to read, upload and delete, and its administrators' to set model
-parameter counts on. Uploading for the team gives a member no reach it lacked, since
-it already reads the team's records, and runs nothing until a plan names the
-record. Server-wide it is `manage_any_orgs` and not `read_any_orgs`, because
-private weights are not roster data.
-
-## Uploading and importing
-
-- **The size and the digest are observations, not claims.** A file is kept only
-  if its bytes hash to the digest it was sent under, and the record's size is
-  the stored file's.
-- **The description is typed.** Only a downloadable model or a prebuilt runtime
-  can be described, each with exactly its own files, and each file must start
-  as its field needs. That is what a record's `artifact` records.
-- **The origin is an observation too.** mgmt writes a record's `origin` only
-  when mgmt itself fetched the bytes from that public source; it cannot check
-  where uploaded bytes came from, so an upload has none.
-- **Results name the public model.** A run from a vault file with a HuggingFace
-  origin groups with the runs from HuggingFace; the row keeps the device's
-  descriptor in `model_vault_descriptor`
-  ([storage.md § `model_descriptor`](../storage.md#model_descriptor--runtime_descriptor)).
-  An upload has no origin, so its runs keep naming the vault file. A campaign
-  revision's `replace_model` moves them onto the public model: it copies each
-  run under the public descriptor
-  ([Carrying jobs into a revision](../api/campaigns.md#carrying-jobs-into-a-revision)).
+On the operator side there are **no new permission names**. New names would
+have left every existing operator granted nothing here until somebody
+re-granted them, for a line the roster vocabulary already draws: a team's
+resources are its members' to read, upload and delete, and its administrators'
+to set model parameter counts on. Uploading for the team gives a member no
+reach it lacked, since it already reads the team's records, and runs nothing
+until a plan names the record. Server-wide it is `manage_any_orgs` and not
+`read_any_orgs`: that name is the roster read, who exists and who belongs
+where, and private weights are not roster data.
 
 Ingestion writes records itself when a model carries an `auth_token`, so no
 token reaches storage
-([plan-ingestion.md §6.2](../plan-ingestion.md#the-import-of-a-gated-model)).
+([plan-ingestion.md §6.2](plan-ingestion.md#the-import-of-a-gated-model)).
 The campaign's owner owns them, so only the owner's devices run the job
-([Fetching](#fetching)). The iOS and Android clients have no vault fetch, so a
-gated job runs on no mobile device.
+([Fetching](#fetching)). The Android client has no vault fetch, so a gated job
+runs on no Android device.
 
 ## Fetching
 
@@ -153,9 +115,8 @@ sequenceDiagram
     D->>D: sha256(body) == the pinned digest?
 ```
 
-Every refusal happens before the first byte. A user may fetch the same URL with
-an account signature, which makes the surface usable from the CLI and from a
-laptop verifying what it uploaded.
+Every refusal comes before the first byte. An account may fetch the same URL
+with its own signature, so an uploader can check what it uploaded.
 
 ## How a plan lines up with a record
 
@@ -178,7 +139,7 @@ consult it when serving: the record is authoritative about whose the bytes are,
 and the device's own owner about who is asking. The field earns its place at
 ingestion, which refuses a job whose claim, pinned digest or `custom_label`
 disagrees with the record, or that names a resource outside the filer's reach
-([plan-ingestion.md §6.2](../plan-ingestion.md#62-ingestion-time)). Each would
+([plan-ingestion.md §6.2](plan-ingestion.md#62-ingestion-time)). Each would
 otherwise fail on every device that claimed it, and at ingestion the reason can
 still be named. It is a walk of the JSON rather than a parse of the descriptor,
 so the server reads only the arm it serves. A checked `principal_id` is what a
@@ -195,7 +156,7 @@ claim-time rule could later rest on.
   the key answers that.
 - **No scheduled blob sweep.** A file outlives its last record only when a
   delete failed midway; an operator reclaims it with `pipette-mgmt vault prune`
-  ([cli.md](../cli.md#pipette-mgmt-vault-listshowdeleteprune)).
+  ([cli.md](cli.md#pipette-mgmt-vault-listshowdeleteprune)).
 
 ## Open
 
@@ -211,9 +172,9 @@ claim-time rule could later rest on.
   offered it. Its precondition is met: `principal_id` is checked at ingestion.
   What remains is the matcher, and it is not small:
   `pipette_core::matching::job_matches_client` judges a body against a `Client`
-  alone, a device's owner is a read the matcher does not make, and the eligible
-  index is cached per capability set, so it would need a reindex marker on every
-  ownership change.
+  and the fleet tags, a device's owner is a read the matcher does not make, and
+  a device's eligibility rows are rebuilt only when it is flagged, so every
+  ownership change would have to flag the device.
 - **Presigned redirects.** mgmt streams the object today, so a fleet pulling a
   large checkpoint puts that bandwidth through the service. A presigned URL
   issued only after the gate passes would take mgmt out of the byte path without

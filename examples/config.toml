@@ -32,6 +32,7 @@ authorities = ["localhost:3000", "127.0.0.1:3000", "localhost:5173", "127.0.0.1:
 
 # --- plan filing (serve and the `campaigns` commands) ---
 # plan_max_jobs = 5000
+# session_max_duration_secs = 28800    # 1 to 16,777,216 seconds. Omit to disable filing.
 # hf_import_endpoint = "https://huggingface.co"
 # hf_import_max_concurrent = 2
 # hf_max_concurrent_requests = 8         # must exceed hf_import_max_concurrent

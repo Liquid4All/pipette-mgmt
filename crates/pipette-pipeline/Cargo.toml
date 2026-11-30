@@ -24,7 +24,6 @@ jiff.workspace = true
 futures.workspace = true
 hex.workspace = true
 libc.workspace = true
-rustix.workspace = true
 # `stream` gives `Response::bytes_stream`, which an import streams a download
 # through.
 reqwest = { workspace = true, features = ["stream"] }

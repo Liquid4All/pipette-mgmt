@@ -1483,6 +1483,30 @@ async fn a_grant_is_what_lets_a_device_claim_work() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn host_sessions_is_granted_and_revoked_by_name() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    setup_benchmarks(dir.path())?;
+    let state = make_state(dir.path()).await?;
+    let admin = device_admin(&state).await?;
+    let (_, client_id) = registered_device(&state).await?;
+    let uri = format!("/api/v1/clients/{client_id}/permissions");
+
+    let grant = json!({ "add": ["host_sessions"] });
+    let body = body_json(signed_json(&state, &admin, "PATCH", &uri, &grant).await?).await?;
+    assert_eq!(body["changed"], true);
+    assert_eq!(
+        body["permissions"],
+        json!(["host_sessions", "submit_results"])
+    );
+
+    let revoke = json!({ "remove": ["host_sessions"] });
+    let body = body_json(signed_json(&state, &admin, "PATCH", &uri, &revoke).await?).await?;
+    assert_eq!(body["changed"], true);
+    assert_eq!(body["permissions"], json!(["submit_results"]));
+    Ok(())
+}
+
 /// A `PUT` states the whole set, so it drops a name this build does not know
 /// and an empty one clears the device; an amend leaves such a name where it is.
 #[tokio::test]

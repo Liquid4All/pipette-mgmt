@@ -44,22 +44,43 @@ async fn error_of(resp: axum::http::Response<axum::body::Body>) -> anyhow::Resul
     "contact_email": "ops+ci@example.test",
     "account_type": "service",
     "permissions": ["submit_plans", "manage_orgs"],
-}))]
+}), "manage_orgs")]
 #[case::amend(
     "PATCH",
     "/api/v1/users/{id}/permissions",
-    json!({ "add": ["submit_plans", "manage_orgs"] })
+    json!({ "add": ["submit_plans", "manage_orgs"] }),
+    "manage_orgs"
 )]
 #[case::set(
     "PUT",
     "/api/v1/users/{id}/permissions",
-    json!({ "permissions": ["submit_plans", "manage_orgs"] })
+    json!({ "permissions": ["submit_plans", "manage_orgs"] }),
+    "manage_orgs"
+)]
+#[case::open_sessions(
+    "PATCH",
+    "/api/v1/users/{id}/permissions",
+    json!({ "add": ["open_sessions"] }),
+    "open_sessions"
+)]
+#[case::open_any_sessions(
+    "PATCH",
+    "/api/v1/users/{id}/permissions",
+    json!({ "add": ["open_any_sessions"] }),
+    "open_any_sessions"
+)]
+#[case::cancel_any_sessions(
+    "PATCH",
+    "/api/v1/users/{id}/permissions",
+    json!({ "add": ["cancel_any_sessions"] }),
+    "cancel_any_sessions"
 )]
 #[tokio::test]
 async fn a_service_account_is_granted_no_admin_name(
     #[case] method: &str,
     #[case] path: &str,
     #[case] body: Value,
+    #[case] rejected_name: &str,
 ) -> anyhow::Result<()> {
     let (_dir, state) = state().await?;
     let admin = server_admin(&state).await?;
@@ -71,7 +92,7 @@ async fn a_service_account_is_granted_no_admin_name(
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
         error_of(resp).await?,
-        "a service account cannot hold manage_orgs"
+        format!("a service account cannot hold {rejected_name}")
     );
     assert!(
         state

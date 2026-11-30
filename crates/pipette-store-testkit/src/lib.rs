@@ -46,13 +46,13 @@ use pipette_store::{
     CampaignBacklog, CampaignPage, CampaignStore, CatalogStore, CellResult, CellScope,
     ClaimOutcome, ClaimResult, ClientListing, ClientPage, ClientStore, ContentKeyCas,
     ContentKeyClaim, ContentKeyRecord, ContentKeyVersion, CreateOutcome, DatasetCacheStore,
-    EmailClaim, EvalPackageStore, JobHolder, JobPlanMarker, JobState, KeyIndexStore,
+    EmailClaim, EvalPackageStore, JobHolder, JobPlanMarker, JobState, KeyIndexStore, LeaseRenewal,
     ModelParamsPage, ModelParamsStore, OrgStore, PendingSourceMarker, PlanFilter, PlanListing,
     PlanPage, PlanReach, PlanStore, ReclaimOutcome, RecordedRun, RecycleResult, RedateResult,
-    ReindexBatch, RenewLeaseResult, ScoreQueueStage, SlugClaim, StagedWrite, SubmissionStore,
-    TagStore, TodoStore, UnreadableObjectError, UserStore, VaultResourcePage, VaultStore,
-    drain_campaigns, drain_clients, drain_matching_plans, drain_model_params,
-    drain_vault_resources,
+    ReindexBatch, RenewLeaseResult, ScoreQueueStage, SessionFilingUnsupportedError, SessionFilter,
+    SlugClaim, StagedWrite, SubmissionStore, TagStore, TodoStore, UnreadableObjectError, UserStore,
+    VaultResourcePage, VaultStore, drain_campaigns, drain_clients, drain_matching_plans,
+    drain_model_params, drain_vault_resources,
 };
 
 /// A `NonZeroUsize` from a literal, without the `unwrap` the lint policy bans.
@@ -146,6 +146,7 @@ impl TodoStore for TodoStoreUnimplemented {
         _job_id: &JobId,
         _client_id: &ClientId,
         _new_expiry: Timestamp,
+        _renewal: LeaseRenewal,
     ) -> anyhow::Result<RenewLeaseResult> {
         anyhow::bail!("renew_lease: not implemented by this fake")
     }
@@ -522,8 +523,7 @@ impl TagStore for TagStoreUnimplemented {
 }
 
 /// An [`AuditStore`] that keeps each appended event in memory, for a test
-/// about what is recorded and when. Its reads, prunes and counts return an
-/// error.
+/// about what is recorded and when.
 #[derive(Default)]
 pub struct CapturingAuditStore(std::sync::Mutex<Vec<AuditEvent>>);
 
@@ -534,6 +534,20 @@ impl CapturingAuditStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    fn session_entries(&self, job_ids: &[JobId], actions: &[&str]) -> Vec<AuditEvent> {
+        self.events()
+            .into_iter()
+            .filter(|event| {
+                actions.contains(&event.action.kind())
+                    && job_ids.iter().any(|job_id| {
+                        event.targets.contains(&AuditTarget::Job {
+                            job_id: job_id.clone(),
+                        })
+                    })
+            })
+            .collect()
     }
 }
 
@@ -562,6 +576,42 @@ impl AuditStore for CapturingAuditStore {
 
     async fn count_before(&self, _: Timestamp) -> anyhow::Result<u64> {
         anyhow::bail!("count_before: not implemented by this fake")
+    }
+
+    async fn list_session_requests(
+        &self,
+        filter: &pipette_store::SessionFilter,
+        before: Option<&AuditEventId>,
+        limit: NonZeroUsize,
+    ) -> anyhow::Result<AuditPage> {
+        let mut kept: Vec<AuditEvent> = self
+            .events()
+            .into_iter()
+            .rev()
+            .filter(|event| filter.admits(event))
+            .filter(|event| before.is_none_or(|before| event.event_id < *before))
+            .collect();
+        let more = kept.len() > limit.get();
+        kept.truncate(limit.get());
+        Ok(AuditPage {
+            resume_after: kept
+                .last()
+                .filter(|_| more)
+                .map(|event| event.event_id.clone()),
+            items: kept,
+            unreadable: Vec::new(),
+        })
+    }
+
+    async fn session_events(
+        &self,
+        job_ids: &[pipette_plan_types::JobId],
+    ) -> anyhow::Result<Vec<AuditEvent>> {
+        Ok(self.session_entries(job_ids, &pipette_store::SESSION_ACTIONS))
+    }
+
+    async fn session_updates(&self, job_ids: &[JobId]) -> anyhow::Result<Vec<AuditEvent>> {
+        Ok(self.session_entries(job_ids, &pipette_store::SESSION_UPDATE_ACTIONS))
     }
 }
 
@@ -3655,6 +3705,163 @@ pub async fn assert_vault_import_roundtrip(store: &dyn VaultStore) -> anyhow::Re
     Ok(())
 }
 
+/// A session's audit entries list the newest request first, by session user
+/// and by device, and a job's session entries read back oldest first.
+pub async fn assert_session_listing_contract(store: &dyn AuditStore) -> anyhow::Result<()> {
+    let device = ClientId::try_new("ev1_0123456789abcdef")?;
+    let other_device = ClientId::try_new("ev1_fedcba9876543210")?;
+    let (alice, bob) = (UserId::mint(), UserId::mint());
+    let entry = |action: AuditAction, job_id: &JobId, user_id: &UserId, client_id: &ClientId| {
+        let mut event = new_event(
+            AuditActor::Client {
+                client_id: client_id.clone(),
+            },
+            action,
+            AuditOutcome::Succeeded,
+        );
+        event.targets = [
+            AuditTarget::Job {
+                job_id: job_id.clone(),
+            },
+            AuditTarget::User {
+                user_id: user_id.clone(),
+            },
+            AuditTarget::Client {
+                client_id: client_id.clone(),
+            },
+        ]
+        .into();
+        event
+    };
+    let requested = |n: u32, user_id: &UserId, client_id: &ClientId| -> anyhow::Result<_> {
+        let job_id = JobId::try_new(format!("job-session-{n}"))?;
+        let action = AuditAction::SessionRequested {
+            plan_id: PlanId::try_new(format!("plan-session-{n}"))?,
+            job_id: job_id.clone(),
+            user_id: user_id.clone(),
+            client_id: client_id.clone(),
+            max_duration: NonZeroU64::MIN,
+        };
+        Ok((entry(action, &job_id, user_id, client_id), job_id))
+    };
+
+    let (first, first_job) = requested(1, &alice, &device)?;
+    let started = entry(
+        AuditAction::SessionStarted {
+            plan_id: PlanId::try_new("plan-session-1")?,
+            job_id: first_job.clone(),
+            leased_at: Timestamp::UNIX_EPOCH,
+        },
+        &first_job,
+        &alice,
+        &device,
+    );
+    // Check that session queries omit other actions on the same job.
+    let claim = entry(
+        AuditAction::Http {
+            method: "POST".into(),
+            route: "/plans/claim".into(),
+            path: "/plans/claim".into(),
+            status: 200,
+        },
+        &first_job,
+        &alice,
+        &device,
+    );
+    let (second, _) = requested(2, &bob, &device)?;
+    let ended = entry(
+        AuditAction::SessionEnded {
+            plan_id: PlanId::try_new("plan-session-1")?,
+            job_id: first_job.clone(),
+            cause: pipette_plan_types::SessionEndCause::Exited,
+            duration_secs: Some(60),
+        },
+        &first_job,
+        &alice,
+        &device,
+    );
+    let (third, _) = requested(3, &alice, &other_device)?;
+    for event in [&first, &started, &claim, &second, &ended, &third] {
+        store.append(event).await?;
+    }
+    let ids = |events: &[&AuditEvent]| -> Vec<AuditEventId> {
+        events.iter().map(|event| event.event_id.clone()).collect()
+    };
+
+    let filter = |user_id: Option<&UserId>, client_id: Option<&ClientId>| SessionFilter {
+        user_id: user_id.cloned(),
+        client_id: client_id.cloned(),
+    };
+    let walks = [
+        (
+            "every session",
+            filter(None, None),
+            1,
+            ids(&[&third, &second, &first]),
+        ),
+        (
+            "alice",
+            filter(Some(&alice), None),
+            1,
+            ids(&[&third, &first]),
+        ),
+        (
+            "the device",
+            filter(None, Some(&device)),
+            10,
+            ids(&[&second, &first]),
+        ),
+        (
+            "bob on the device",
+            filter(Some(&bob), Some(&device)),
+            10,
+            ids(&[&second]),
+        ),
+        (
+            "bob elsewhere",
+            filter(Some(&bob), Some(&other_device)),
+            10,
+            Vec::new(),
+        ),
+    ];
+    for (label, filter, per_page, expected) in walks {
+        let mut seen = Vec::new();
+        let mut before = None;
+        loop {
+            let page = store
+                .list_session_requests(&filter, before.as_ref(), nonzero_usize(per_page))
+                .await?;
+            assert!(page.items.len() <= per_page, "{label}");
+            assert!(
+                page.items.iter().all(|event| filter.admits(event)),
+                "{label}"
+            );
+            seen.extend(page.items.into_iter().map(|event| event.event_id));
+            match page.resume_after {
+                Some(next) => before = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(seen, expected, "{label}");
+    }
+
+    assert_eq!(
+        store
+            .session_events(std::slice::from_ref(&first_job))
+            .await?,
+        vec![first, started.clone(), ended.clone()]
+    );
+    assert_eq!(store.session_events(&[]).await?, Vec::new());
+    assert_eq!(
+        store
+            .session_updates(std::slice::from_ref(&first_job))
+            .await?,
+        vec![started, ended]
+    );
+    assert_eq!(store.session_updates(&[]).await?, Vec::new());
+    Ok(())
+}
+
 /// An event by a fresh account, listed in `org_ids`' logs.
 pub fn an_audit_event(org_ids: &[&str]) -> anyhow::Result<AuditEvent> {
     let mut event = new_event(
@@ -4119,8 +4326,107 @@ pub async fn assert_campaign_replace_is_conditional(
         .await
 }
 
-/// Replaces racing from one read: exactly one lands, and the record holds its
-/// edit.
+/// A store without session filing support rejects the request before writing.
+pub async fn assert_session_filing_requires_postgres(
+    store: &dyn CampaignStore,
+) -> anyhow::Result<()> {
+    let candidate = Campaign::new_session(UserId::mint(), OrgId::mint(), Timestamp::now())?;
+    let error = store
+        .session_campaign(&candidate)
+        .await
+        .err()
+        .context("the store accepted a session campaign")?;
+    assert!(error.is::<SessionFilingUnsupportedError>(), "{error:#}");
+    assert!(drain_campaigns(store).await?.items.is_empty());
+    Ok(())
+}
+
+/// The store returns the same session campaign for each account and
+/// organization. It reads back the session marker and rejects a regular
+/// campaign as a candidate.
+pub async fn assert_session_campaign_is_one_per_account(
+    store: &dyn CampaignStore,
+) -> anyhow::Result<()> {
+    let (user, org) = (UserId::mint(), OrgId::mint());
+    let session = |user: &UserId, org: &OrgId| {
+        Campaign::new_session(user.clone(), org.clone(), Timestamp::now())
+    };
+
+    let first = store.session_campaign(&session(&user, &org)?).await?;
+    assert_eq!(first.session_of.as_ref(), Some(&user));
+    assert_eq!(first.owner.org_id(), &org);
+    assert_eq!(first.current_plan_id, None);
+    assert_eq!(
+        store.get_campaign(&first.campaign_id).await?,
+        Some(first.clone()),
+        "the session mark survives the store"
+    );
+    assert_eq!(
+        store.session_campaign(&session(&user, &org)?).await?,
+        first,
+        "a second call returns the stored campaign"
+    );
+
+    let other_user = store
+        .session_campaign(&session(&UserId::mint(), &org)?)
+        .await?;
+    let other_org = store
+        .session_campaign(&session(&user, &OrgId::mint())?)
+        .await?;
+    assert_ne!(other_user.campaign_id, first.campaign_id);
+    assert_ne!(other_org.campaign_id, first.campaign_id);
+
+    let plain = NewCampaign::new(
+        NonEmptyTrimmedString::try_new("Nightly")?,
+        CampaignOwner::Org { org_id: org },
+    )
+    .around(PlanId::from_uuid(uuid::Uuid::now_v7()), Timestamp::now());
+    assert!(store.session_campaign(&plain).await.is_err());
+    assert_eq!(store.get_campaign(&plain.campaign_id).await?, None);
+
+    let listed = drain_campaigns(store).await?.items;
+    assert_eq!(listed, vec![first, other_user, other_org]);
+    Ok(())
+}
+
+/// All concurrent callers get the same session campaign.
+/// The store contains one campaign.
+pub async fn assert_racing_session_campaigns_are_one(
+    store: std::sync::Arc<dyn CampaignStore>,
+) -> anyhow::Result<()> {
+    const RACERS: usize = 16;
+    let (user, org) = (UserId::mint(), OrgId::mint());
+    let start = std::sync::Arc::new(tokio::sync::Barrier::new(RACERS));
+    let racers = (0..RACERS).map(|_| {
+        let (store, user, org, start) = (store.clone(), user.clone(), org.clone(), start.clone());
+        tokio::spawn(async move {
+            let candidate = Campaign::new_session(user, org, Timestamp::now())?;
+            start.wait().await;
+            store.session_campaign(&candidate).await
+        })
+    });
+    let ids: BTreeSet<CampaignId> = futures::future::try_join_all(racers)
+        .await?
+        .into_iter()
+        .map(|stored| stored.map(|campaign| campaign.campaign_id))
+        .collect::<anyhow::Result<_>>()?;
+    let [id] = Vec::from_iter(ids)
+        .try_into()
+        .map_err(|ids: Vec<CampaignId>| {
+            anyhow::anyhow!("the racers got {} session campaigns, not one", ids.len())
+        })?;
+    let stored: Vec<CampaignId> = drain_campaigns(store.as_ref())
+        .await?
+        .items
+        .into_iter()
+        .map(|campaign| campaign.campaign_id)
+        .collect();
+    assert_eq!(stored, vec![id]);
+    Ok(())
+}
+
+/// Only one of the concurrent replacements succeeds.
+/// The stored campaign contains that replacement's edit.
 pub async fn assert_racing_campaign_replaces_land_once(
     store: std::sync::Arc<dyn CampaignStore>,
 ) -> anyhow::Result<()> {
@@ -7150,7 +7456,9 @@ pub async fn assert_todo_renew_branches(
             enqueue(store, &job, exp).await?;
             claim(store, &job, exp, client, old).await?;
             assert_eq!(
-                store.renew_lease(&job, client, new).await?,
+                store
+                    .renew_lease(&job, client, new, LeaseRenewal::Heartbeat)
+                    .await?,
                 RenewLeaseResult::Renewed(exp)
             );
             Ok(Lease {
@@ -7172,7 +7480,9 @@ pub async fn assert_todo_renew_branches(
     enqueue(store, &wrong, ExpiresAt::Never).await?;
     claim(store, &wrong, ExpiresAt::Never, &other, old).await?;
     assert_eq!(
-        store.renew_lease(&wrong, &client, new).await?,
+        store
+            .renew_lease(&wrong, &client, new, LeaseRenewal::Heartbeat)
+            .await?,
         RenewLeaseResult::WrongClient
     );
     assert_eq!(
@@ -7188,12 +7498,19 @@ pub async fn assert_todo_renew_branches(
     let queued = todo_job("renew", "queued")?;
     enqueue(store, &queued, ExpiresAt::Never).await?;
     assert_eq!(
-        store.renew_lease(&queued, &client, new).await?,
+        store
+            .renew_lease(&queued, &client, new, LeaseRenewal::Heartbeat)
+            .await?,
         RenewLeaseResult::NotFound
     );
     assert_eq!(
         store
-            .renew_lease(&todo_job("renew", "absent")?, &client, new)
+            .renew_lease(
+                &todo_job("renew", "absent")?,
+                &client,
+                new,
+                LeaseRenewal::Heartbeat
+            )
             .await?,
         RenewLeaseResult::NotFound
     );
@@ -7294,7 +7611,9 @@ pub async fn assert_todo_sub_second_lease_round_trip(
     enqueue(store, &renewed_job, ExpiresAt::Never).await?;
     claim(store, &renewed_job, ExpiresAt::Never, &client, raw).await?;
     assert_eq!(
-        store.renew_lease(&renewed_job, &client, renewed).await?,
+        store
+            .renew_lease(&renewed_job, &client, renewed, LeaseRenewal::Heartbeat)
+            .await?,
         RenewLeaseResult::Renewed(ExpiresAt::Never)
     );
     assert_eq!(
@@ -7795,4 +8114,14 @@ pub async fn assert_todo_targeted_reads(
         assert!(store.denials_for_jobs(&ids).await?.is_empty());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod capturing_audit_store_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_fake_meets_the_session_listing_contract() -> anyhow::Result<()> {
+        assert_session_listing_contract(&CapturingAuditStore::default()).await
+    }
 }

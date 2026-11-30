@@ -25,18 +25,11 @@ right gates the *projection*, not the route, exactly as it does for the
 | `fleet` | absent | present |
 | `groups[].ladder`, `groups[].roster`, `groups[].live_*_client_count` | absent | present |
 
-`fleet_detail` is `"withheld"` or `"full"`, so a reader can tell an absent count
-from a zero one.
-
 `census` counts the **caller's own jobs**, so it is not gated. At the withheld
 tier the headline uses one fixed sentence per fleet-dependent state: it does
 not name which fleet gate blocks clients, count unblocked clients, or reveal
 whether cached starved groups now match a working client. `description` and `never_matches`
 are omitted because both can quote the clause set.
-
-The residual at the withheld tier is one bit per requirement set (something
-matches, or nothing does), and that bit is inseparable from reporting starvation
-at all.
 
 ## Response
 
@@ -61,5 +54,3 @@ malformed queue keys.
 | Status | When |
 |--------|------|
 | 200 | The explanation; a caller with `read_plans` and no fleet right gets the withheld projection, never a `403` |
-| 401 | Missing or invalid auth headers, or an `X-Client-Id` that is not a `user_…` |
-| 403 | Caller holds neither `read_plans` nor `read_any_plans` |

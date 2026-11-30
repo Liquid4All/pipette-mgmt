@@ -19,4 +19,4 @@ In that order: the caller's authority first, so a caller holding none reads
 |--------|------|
 | 200 | The plan the revision replaces, and its document |
 | 403 | The caller holds no campaign authority, the campaign is outside its scope, or it lacks the grants a [variant edit](edit_variants.md) names over the plan the campaign runs |
-| 409 | The campaign runs no plan, or runs one with no stored document |
+| 409 | The campaign runs no plan, or runs one with no stored document. Or the route rejects a [session campaign](../campaigns.md#session-campaigns) |

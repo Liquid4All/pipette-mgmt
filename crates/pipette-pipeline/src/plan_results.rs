@@ -387,7 +387,7 @@ fn valid_job_id<'de, D: Deserializer<'de>>(id: D) -> Result<Option<JobId>, D::Er
 
 /// What a result row selects, beside the job id, [`DEVICE_COLUMNS`] and the
 /// `parameter_*` and `observation_*` columns.
-/// `docs/storage.md` and `docs/api/plans/get_plan_results_csv.md` document it;
+/// `docs/warehouse.md` and `docs/api/plans/get_plan_results_csv.md` document it;
 /// keep them in step.
 const COLUMNS: &[&str] = &[
     "w.benchmark_id",

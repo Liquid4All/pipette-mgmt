@@ -23,7 +23,7 @@
   const refusal = $derived(newCampaignRefusal(reader));
   // The organization the page was opened from, else the reader's own: the owner, whose listing the crumbs lead back to.
   const owner = chosenOwner(newCampaignOwners(session.account!), here.query.get("owner"));
-  const under = $derived(ownerBranch({ type: "org", org_id: owner }, session.known, CAMPAIGN_PAGES));
+  const under = $derived(ownerBranch({ type: "org", org_id: owner }, session.known, CAMPAIGN_PAGES, session.readsRoster));
   $effect(() => { here.under = refusal ? null : under.href; });
 
   let name = $state("");

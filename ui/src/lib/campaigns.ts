@@ -55,10 +55,10 @@ export const CAMPAIGN_PAGES: OwnedPages = { org: "org-campaigns", all: "campaign
  * owner's listing once `detail` is read (never, for a reader refused it).
  */
 export function planTrail(plan_id: string, campaign_id: string | null, detail: NamedCampaignOverview | null,
-                          known: (OrgRef | null)[]): readonly Crumb[] {
+                          known: (OrgRef | null)[], linked: boolean): readonly Crumb[] {
   if (!campaign_id) return [{ label: "Plans", href: pathOf({ page: "plans" }) }];
   const campaign = { label: detail?.name ?? "Campaign", href: campaignPlanLink(campaign_id, plan_id) };
-  return detail ? [...underTrail(ownerBranch(detail.owner, known, CAMPAIGN_PAGES), "Campaigns"), campaign]
+  return detail ? [...underTrail(ownerBranch(detail.owner, known, CAMPAIGN_PAGES, linked), "Campaigns"), campaign]
     : [campaign];
 }
 

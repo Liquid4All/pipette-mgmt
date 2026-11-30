@@ -41,7 +41,7 @@ endpoint used by `pipette-mgmt score-eval`.
 | `completions[].id` | string | Must match a sample `id` from the samples endpoint |
 | `completions[].completion` | string | The model's output text |
 | `completions[].stop_reason` | string, optional | How generation ended, as the client recorded it (see [the stop_reason enum](#per-sample-stop_reason-canonical)). Omitted when the client reported none |
-| `enable_thinking` | bool, optional | The `enable_thinking` the job's model flags asked for, read from the submission's server-stamped [`requested_model_flags`](storage.md#requested_model_flags--requested_runtime_flags--requested_benchmark_flags): an `eval`'s and a `vlm_eval`'s alike. Omitted when the job set none (a model with no reasoning mode), or when no request was recorded (an ad-hoc submission, for one). An `asr_eval`'s is its recipe's, always `false`: every ASR run has thinking off, and the scorer refuses `true` |
+| `enable_thinking` | bool, optional | The `enable_thinking` the job's model flags asked for, read from the submission's server-stamped [`requested_model_flags`](warehouse.md#requested_model_flags--requested_runtime_flags--requested_benchmark_flags): an `eval`'s and a `vlm_eval`'s alike. Omitted when the job set none (a model with no reasoning mode), or when no request was recorded (an ad-hoc submission, for one). An `asr_eval`'s is its recipe's, always `false`: every ASR run has thinking off, and the scorer refuses `true` |
 | `prompt_profile` | string, optional | A `vlm_eval`'s, when its entry names one; always an `asr_eval`'s, whose scorer cleans each answer as that family's runtime does |
 | `samples_digest` | string, optional | A `vlm_eval`'s and an `asr_eval`'s: the entry's pinned samples digest (`sha256:` and its `[dataset.upstream] identity`), sent once the submission reported the pinned corpus. The scorer answers `409` when it no longer serves those samples, and the job stays queued ([benchmarks.md](benchmarks.md#the-samples-a-device-runs-the-corpus)) |
 
@@ -87,7 +87,7 @@ labelled**: e.g. a client that didn't report a stop reason.
 
 The companion columns (`stop_reason_source`, `stop_detail`,
 `completion_tokens`) and how mgmt fills them are in
-[storage.md §6](storage.md#6-eval-sample-results-contract); the wire fields a
+[warehouse.md §2](warehouse.md#2-eval-sample-results-contract); the wire fields a
 client sends are in
 [httpapi.md §2.7.1.1.1](httpapi.md#27111-per-sample-generation-metadata).
 `stop_reason` is the sole source of truth for a failed sample. There is **no**
@@ -148,8 +148,8 @@ refused. The context's `samples_excluded` goes to the row's `eval_metadata`.
 would skew it; mgmt refuses such a response and keeps the submission for
 investigation. Failed completions stay in the denominator. Per-sample rows,
 `eval_metadata` and the accuracy metric are described in
-[storage.md §6](storage.md#6-eval-sample-results-contract) and
-[storage.md § Per-run metadata](storage.md#per-run-metadata-eval_metadata).
+[warehouse.md §2](warehouse.md#2-eval-sample-results-contract) and
+[warehouse.md § Per-run metadata](warehouse.md#per-run-metadata-eval_metadata).
 
 ---
 

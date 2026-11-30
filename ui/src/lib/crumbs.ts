@@ -15,8 +15,12 @@ export const SERVER: readonly Crumb[] = [{ label: "Server" }];
 export const ORGS: Readonly<Crumb> = { label: "Organizations", href: pathOf({ page: "orgs" }) };
 export const USERS: Readonly<Crumb> = { label: "Users", href: pathOf({ page: "users" }) };
 
-/** An organization's steps, by its record or, before that resolves, the handle an address named. */
-export function orgTrail(org: OrgRef | string): readonly Crumb[] {
+/**
+ * Use the organization record when available and the handle from the URL otherwise.
+ * Link to the roster pages when `linked` is true.
+ */
+export function orgTrail(org: OrgRef | string, linked: boolean): readonly Crumb[] {
   const [label, reference] = typeof org === "string" ? [org, org] : [orgName(org), handle(org)];
+  if (!linked) return [{ label: ORGS.label }, { label }];
   return [ORGS, { label, href: pathOf({ page: "org", org: reference }) }];
 }

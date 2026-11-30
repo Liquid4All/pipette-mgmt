@@ -15,6 +15,7 @@
   import OwnerPicker from "../lib/components/OwnerPicker.svelte";
   import PageHead from "../lib/components/PageHead.svelte";
   import PermissionBoxes from "../lib/components/PermissionBoxes.svelte";
+  import SessionRequest from "../lib/components/SessionRequest.svelte";
   import SettingRow from "../lib/components/SettingRow.svelte";
   import DangerZone from "../lib/components/DangerZone.svelte";
   import SettingsSection from "../lib/components/SettingsSection.svelte";
@@ -133,7 +134,7 @@
   }
 </script>
 
-<PageHead trail={branch ? deviceTrail(branch) : []} title={record ? deviceLabel(record) : id}
+<PageHead trail={branch ? deviceTrail(branch, session.readsRoster) : []} title={record ? deviceLabel(record) : id}
           action={session.account ? auditAction(session.account, id) : null} />
 {#if work.error}<p class="err" role="alert">{work.error}</p>{/if}
 
@@ -195,6 +196,8 @@
     </dl>
 
     {#if session.account?.may.read_fleet}<DeviceCatalog clientId={view.client_id} />{/if}
+
+    {#if view.may_open_session}<SessionRequest clientId={view.client_id} />{/if}
 
     {#if view.may_administer}
       <div class="settings">

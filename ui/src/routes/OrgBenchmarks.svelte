@@ -27,6 +27,6 @@
   const org = $derived(page.data?.catalogs[0]?.org ?? null);
 </script>
 
-<PageHead trail={orgTrail(org ?? route.org)} title="Benchmarks"
+<PageHead trail={orgTrail(org ?? route.org, session.readsRoster)} title="Benchmarks"
           action={page.data ? newBenchmarkAction(reader, page.data.read, org) : null} />
 <BenchmarkListing branch={{ kind: "org", slug: org?.slug ?? route.org, display_name: org?.display_name }} path={pathOf(route)} of={page} />

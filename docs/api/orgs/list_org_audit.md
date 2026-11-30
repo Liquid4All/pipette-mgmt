@@ -8,6 +8,9 @@ that scope, the organization reads as absent (`404`). A reader with
 another organization gives a `400`. Without these rules, the reader could find
 an organization that a `404` hides.
 
+Session lifecycle events name a device, so the route includes them only for
+callers with `read_clients`. This also applies when filtering by `target`.
+
 The route refuses a service account and pages as
 [pagination](../../httpapi.md#13-pagination) describes. `outcome`, `actor` and
 `target` narrow what it reads ([narrowing the log](../orgs.md#narrowing-the-log)),

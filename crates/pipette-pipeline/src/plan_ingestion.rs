@@ -13,8 +13,9 @@ use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 
-use pipette_core::benchmark::Benchmark;
+use pipette_core::benchmark::{Benchmark, MAX_SESSION_DURATION_SECS};
 use pipette_core::client;
+use pipette_core::client_permission::effective_holds;
 use pipette_core::matching;
 use pipette_core::matching::{
     REQUIRED_FLAGS, REQUIRED_SUFFIX, capability_clauses_malformed, describe_clauses,
@@ -24,12 +25,12 @@ use pipette_core::plan::{JobExpiry, PlanManifest, PlanNotes, PlanSource, Starved
 use pipette_core::todo_filename::Lease;
 use pipette_core::vault::VaultOwner;
 use pipette_plan_types::{
-    BenchmarkId, BenchmarkType, CampaignId, ClientRunSpec, DecisionLlamacppCliStockTools,
-    DescriptorMemberKey, EvalContextError, ExpiresAt, FailureCode, FailureSource, FleetDetail,
-    GgufVision, GgufVisionSource, HeldJob, JobId, Model, ModelFlags, ModelSource, ModelType,
-    NonEmptyTrimmedString, PlanId, PlanStatus, RunSpecError, RuntimeFlagRef, RuntimeFlagsError,
-    RuntimeType, Torch, UserId, VaultResourceId, VlmEvalRecipeError, Warning, WarningKind,
-    unmatched_warning,
+    BenchmarkId, BenchmarkType, CampaignId, ClientId, ClientPermission, ClientRunSpec,
+    DecisionLlamacppCliStockTools, DescriptorMemberKey, EvalContextError, ExpiresAt, FailureCode,
+    FailureSource, FleetDetail, GgufVision, GgufVisionSource, HeldJob, JobId, Model, ModelFlags,
+    ModelSource, ModelType, NonEmptyTrimmedString, PlanId, PlanStatus, RunSpecError,
+    RuntimeFlagRef, RuntimeFlagsError, RuntimeType, SessionJob, Torch, UserId, VaultResourceId,
+    VlmEvalRecipeError, Warning, WarningKind, unmatched_warning,
 };
 use pipette_store::{
     CellResult, CellScope, ClientStore, ContentKeyCas, ContentKeyClaim, ContentKeyRecord,
@@ -273,6 +274,14 @@ pub enum JobRejectionError {
     },
     #[error("`spec` is missing required field `{field}`")]
     MissingSpecField { field: &'static str },
+    #[error("a session names exactly one device in `clients`, and this body names {count}")]
+    SessionClients { count: usize },
+    /// `value` is the offending JSON, or `null` when the field is absent.
+    #[error(
+        "a session needs `spec.max_duration` as a whole number of seconds between 1 and {max}, got {value}",
+        max = MAX_SESSION_DURATION_SECS
+    )]
+    SessionMaxDuration { value: String },
     /// Only for a spec this build parses.
     #[error("`spec` cannot run: {0}")]
     UnrunnableSpec(RunSpecError),
@@ -1726,7 +1735,7 @@ pub struct PlanSubmission<J = Vec<(String, Value)>> {
     pub jobs: J,
     /// The plan document the jobs were expanded from, stored beside the
     /// manifest. `None` files a plan with no document, the shape of a plan
-    /// filed as job bodies. Only tests file one.
+    /// filed as job bodies: a session, or a test.
     pub source: Option<PlanSource>,
     /// The planner's warnings on [`source`](Self::source), stored on the
     /// manifest. Empty for a plan submitted as job bodies.
@@ -1955,6 +1964,43 @@ pub async fn ingest_jobs(
     ctx: &IngestContext<'_>,
     submission: PlanSubmission,
 ) -> Result<IngestReport, IngestError> {
+    let staged = stage_jobs(ctx, submission, None).await?;
+    staged.publish(ctx.plans).await
+}
+
+/// Stage the single device-pinned session job. Its campaign publishes the
+/// final manifest together with the campaign update.
+pub async fn stage_session(
+    ctx: &IngestContext<'_>,
+    membership: CampaignMembership,
+    submitted_by: &UserId,
+    job: SessionJob,
+) -> Result<StagedPlan, IngestError> {
+    let [target] = &job.clients;
+    let body = job.to_body().context("failed to build the session job")?;
+    stage_jobs(
+        ctx,
+        PlanSubmission {
+            resolved: Vec::new(),
+            submitted_sha256: None,
+            note: None,
+            change: None,
+            submitted_by: Some(submitted_by.clone()),
+            membership,
+            jobs: vec![("0".to_owned(), body)],
+            source: None,
+            plan_warnings: Vec::new(),
+        },
+        Some(target),
+    )
+    .await
+}
+
+async fn stage_jobs(
+    ctx: &IngestContext<'_>,
+    submission: PlanSubmission,
+    target: Option<&ClientId>,
+) -> Result<StagedPlan, IngestError> {
     let PlanSubmission {
         resolved,
         submitted_sha256,
@@ -1967,7 +2013,7 @@ pub async fn ingest_jobs(
         plan_warnings,
     } = submission;
     let jobs = prepare_jobs(ctx, &membership.owner, jobs).await?;
-    ingest_prepared(
+    stage_prepared(
         ctx,
         PlanSubmission {
             resolved,
@@ -1980,6 +2026,7 @@ pub async fn ingest_jobs(
             source,
             plan_warnings,
         },
+        target,
     )
     .await
 }
@@ -1994,6 +2041,71 @@ pub async fn ingest_prepared(
     ctx: &IngestContext<'_>,
     submission: PlanSubmission<PreparedJobs>,
 ) -> Result<IngestReport, IngestError> {
+    let staged = stage_prepared(ctx, submission, None).await?;
+    staged.publish(ctx.plans).await
+}
+
+pub struct StagedPlan {
+    manifest: PlanManifest,
+    report: IngestReport,
+    job_sources_created: usize,
+    job_sources_existing: usize,
+}
+
+impl StagedPlan {
+    /// The final manifest to write atomically with the campaign update.
+    pub fn manifest(&self) -> &PlanManifest {
+        &self.manifest
+    }
+
+    async fn publish(self, plans: &dyn PlanStore) -> Result<IngestReport, IngestError> {
+        plans
+            .put_plan(&self.manifest)
+            .await
+            .with_context(|| format!("finalizing manifest for {}", self.manifest.plan_id))?;
+        Ok(self.published())
+    }
+
+    /// Report the plan after its final manifest has committed.
+    pub fn published(self) -> IngestReport {
+        let Self {
+            manifest,
+            report,
+            job_sources_created,
+            job_sources_existing,
+        } = self;
+        tracing::info!(
+            plan_id = %manifest.plan_id,
+            job_count = report.job_count,
+            merged_job_count = report.merged_job_count,
+            satisfied_job_count = report.merges
+                .iter()
+                .filter(|merge| merge.kind == MergeKind::Satisfied)
+                .count(),
+            status = %manifest.status.label(),
+            submitted_by = manifest.submitted_by.as_ref().map(UserId::as_str),
+            source_sha256 = manifest.source_sha256.as_ref().map(AsRef::<str>::as_ref),
+            plan_warnings = report.plan_warnings.len(),
+            job_sources_created,
+            job_sources_existing,
+            "plan created",
+        );
+        if !report.warnings.is_empty() {
+            tracing::info!(
+                plan_id = %manifest.plan_id,
+                warning_groups = report.warnings.len(),
+                "plan ingested with warnings",
+            );
+        }
+        report
+    }
+}
+
+async fn stage_prepared(
+    ctx: &IngestContext<'_>,
+    submission: PlanSubmission<PreparedJobs>,
+    target: Option<&ClientId>,
+) -> Result<StagedPlan, IngestError> {
     let IngestContext {
         plans,
         todo,
@@ -2382,24 +2494,8 @@ pub async fn ingest_prepared(
         .buffer_unordered(PLAN_JOB_CONCURRENCY)
         .try_collect::<Vec<CreateOutcome>>();
     // The roster is read beside the staging writes, which it does not depend on.
-    let (stored, clients, permissions, tag_markers) = futures::try_join!(
-        staged,
-        async {
-            drain_clients(auth)
-                .await
-                .context("listing clients for fleet match")
-        },
-        async {
-            auth.list_client_permissions()
-                .await
-                .context("listing client permissions for fleet match")
-        },
-        async {
-            tags.list_forward_tag_markers()
-                .await
-                .context("listing client tags for fleet match")
-        },
-    )?;
+    let (stored, (clients, rights, fleet_tags)) =
+        futures::try_join!(staged, load_filing_roster(auth, tags, target))?;
     // Copies can decode tens of MB each. Finish staging and roster reads first,
     // then bound their memory and CPU independently of the database batch.
     // A block, so its locals do not stay alive in the future across the
@@ -2543,10 +2639,7 @@ pub async fn ingest_prepared(
     // key spans every eligibility clause, so a joined job's body matches this
     // one's. The roster is what the claim path admits: approved and holding
     // `perform_work`.
-    warn_unreadable_clients(&clients.unreadable);
-    let rights = matching::FleetRights::new(permissions);
-    let workers = rights.workers(&clients.items);
-    let fleet_tags = matching::FleetTags::new(tag_markers);
+    let workers = rights.workers(&clients);
     // A job with a result waits on no client.
     let outstanding: Vec<&Placement> = distinct.iter().copied().filter(|p| !p.settled).collect();
     let unmatched: Vec<&Placement> = outstanding
@@ -2573,11 +2666,6 @@ pub async fn ingest_prepared(
         warnings: warnings.clone(),
         ..creating
     };
-    plans
-        .put_plan(&final_manifest)
-        .await
-        .with_context(|| format!("finalizing manifest for {plan_id}"))?;
-
     let merges: Vec<MergedInput> = placements
         .iter()
         .filter_map(|p| {
@@ -2588,33 +2676,6 @@ pub async fn ingest_prepared(
             })
         })
         .collect();
-    tracing::info!(
-        plan_id = %plan_id,
-        job_count = job_ids.len(),
-        merged_job_count = merges.len(),
-        satisfied_job_count = merges
-            .iter()
-            .filter(|merge| merge.kind == MergeKind::Satisfied)
-            .count(),
-        status = %status.label(),
-        // Absent for a plan the CLI filed. Logged here, where the durable record
-        // gains the identity.
-        submitted_by = submitted_by.as_ref().map(UserId::as_str),
-        // Absent for a plan filed as job bodies.
-        source_sha256 = source.as_ref().map(|source| source.sha256().as_ref()),
-        plan_warnings = plan_warnings.len(),
-        job_sources_created,
-        job_sources_existing,
-        "plan created",
-    );
-    if !warnings.is_empty() {
-        tracing::info!(
-            plan_id = %plan_id,
-            warning_groups = warnings.len(),
-            "plan ingested with warnings",
-        );
-    }
-
     let replaced = placements
         .iter()
         .filter_map(|p| match &p.parent {
@@ -2622,22 +2683,86 @@ pub async fn ingest_prepared(
             _ => None,
         })
         .collect();
-    Ok(IngestReport {
-        document: source.as_ref().map(|s| s.text().to_owned()),
-        plan_id,
-        note,
-        change,
-        job_count: job_ids.len(),
-        merged_job_count: merges.len(),
-        job_ids: placements
-            .into_iter()
-            .map(|p| (p.label, p.job_id))
-            .collect(),
-        merges,
-        replaced,
-        warnings,
-        plan_warnings,
+    Ok(StagedPlan {
+        manifest: final_manifest,
+        report: IngestReport {
+            document: source.as_ref().map(|s| s.text().to_owned()),
+            plan_id,
+            note,
+            change,
+            job_count: job_ids.len(),
+            merged_job_count: merges.len(),
+            job_ids: placements
+                .into_iter()
+                .map(|p| (p.label, p.job_id))
+                .collect(),
+            merges,
+            replaced,
+            warnings,
+            plan_warnings,
+        },
+        job_sources_created,
+        job_sources_existing,
     })
+}
+
+async fn load_filing_roster(
+    clients: &dyn ClientStore,
+    tags: &dyn TagStore,
+    target: Option<&ClientId>,
+) -> anyhow::Result<(
+    Vec<client::Client>,
+    matching::FleetRights,
+    matching::FleetTags,
+)> {
+    if let Some(target) = target {
+        let (device, permissions) = futures::try_join!(
+            async {
+                clients
+                    .get_client(target)
+                    .await
+                    .context("reading the session device")
+            },
+            async {
+                clients
+                    .get_client_permissions(target)
+                    .await
+                    .context("reading permissions for the session device")
+            },
+        )?;
+        let permissions = permissions
+            .filter(|set| effective_holds(Some(set), ClientPermission::HostSessions))
+            .map(|set| (target.clone(), set));
+        return Ok((
+            device.into_iter().collect(),
+            matching::FleetRights::new(permissions),
+            matching::FleetTags::default(),
+        ));
+    }
+    let (devices, permissions, tag_markers) = futures::try_join!(
+        async {
+            drain_clients(clients)
+                .await
+                .context("listing clients for fleet match")
+        },
+        async {
+            clients
+                .list_client_permissions()
+                .await
+                .context("listing client permissions for fleet match")
+        },
+        async {
+            tags.list_forward_tag_markers()
+                .await
+                .context("listing client tags for fleet match")
+        },
+    )?;
+    warn_unreadable_clients(&devices.unreadable);
+    Ok((
+        devices.items,
+        matching::FleetRights::new(permissions),
+        matching::FleetTags::new(tag_markers),
+    ))
 }
 
 /// What a revision's cells would take from the plan it supersedes, for a dry
@@ -3682,12 +3807,34 @@ fn validate_job(
         .ok_or(JobRejectionError::MissingBenchmark)?;
     let benchmark_id =
         BenchmarkId::try_new(benchmark_id).map_err(JobRejectionError::InvalidBenchmarkId)?;
-    if !catalog.contains_key(&benchmark_id) {
+    let Some(benchmark) = catalog.get(&benchmark_id) else {
         let nearest = nearest_benchmark(catalog, &benchmark_id);
         return Err(JobRejectionError::UnknownBenchmark {
             id: benchmark_id,
             nearest,
         });
+    };
+
+    // A session runs no model and no runtime. The queue reads `max_duration`
+    // to mark the job a session, and reads a bad value as a benchmark job.
+    if benchmark.benchmark_type() == BenchmarkType::Session {
+        let count = obj
+            .get("clients")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if count != 1 {
+            return Err(JobRejectionError::SessionClients { count });
+        }
+        let max_duration = spec.get("max_duration").unwrap_or(&Value::Null);
+        if !max_duration
+            .as_u64()
+            .is_some_and(|secs| (1..=MAX_SESSION_DURATION_SECS).contains(&secs))
+        {
+            return Err(JobRejectionError::SessionMaxDuration {
+                value: bounded(max_duration.to_string()),
+            });
+        }
+        return Ok(());
     }
 
     // Presence only: a truncated spec is refused here rather than leased out
@@ -3707,10 +3854,7 @@ fn validate_job(
             .map_err(JobRejectionError::UnrunnableSpec)?;
         // Every device would mis-measure or fail such a cell, so refuse it here,
         // where the message can still name the knob.
-        if let Some(eval) = catalog
-            .get(&benchmark_id)
-            .and_then(|benchmark| benchmark.def.as_eval().ok())
-        {
+        if let Ok(eval) = benchmark.def.as_eval() {
             eval.check_cell_context(
                 RuntimeType::of(&run_spec.runtime),
                 run_spec.runtime_flags.as_ref(),
@@ -3722,14 +3866,11 @@ fn validate_job(
         }
         // Every device would fail these on every attempt, and clients report
         // that as retriable.
-        if let Some((benchmark, decision)) = catalog.get(&benchmark_id).and_then(|benchmark| {
-            benchmark
-                .def
-                .as_decision_latency()
-                .or_else(|_| benchmark.def.as_decision_max_memory())
-                .ok()
-                .map(|decision| (benchmark, decision))
-        }) {
+        if let Ok(decision) = benchmark
+            .def
+            .as_decision_latency()
+            .or_else(|_| benchmark.def.as_decision_max_memory())
+        {
             if decision.parameter_num_images.into_inner() > 0
                 && matches!(run_spec.model, Model::GgufText(_))
             {
@@ -5446,6 +5587,35 @@ mod tests {
         assert!(parses(foreign_model_and_benchmark_flags()));
         assert!(!parses(cli_spec(json!({"type": "partner_format"}), None)));
         assert!(!parses(flags_for_no_cell()));
+    }
+
+    /// A session body runs no model and no runtime, names one device, and
+    /// carries a positive whole `max_duration`.
+    #[rstest]
+    #[case::one_device(json!({"clients":["ev1_a"],"spec":{"benchmark":"session","max_duration":3600}}), None)]
+    #[case::with_keys_and_image(json!({"clients":["ev1_a"],"merge_duplicates":false,"spec":{"benchmark":"session","max_duration":60,"authorized_keys":["ssh-ed25519 AAAA k"],"image":"ubuntu:24.04"}}), None)]
+    #[case::requires_only(json!({"requires":["os:linux"],"spec":{"benchmark":"session","max_duration":60}}), Some((|k| matches!(k, JobRejectionError::SessionClients { count: 0 })) as Kind))]
+    #[case::two_devices(json!({"clients":["ev1_a","ev1_b"],"spec":{"benchmark":"session","max_duration":60}}), Some((|k| matches!(k, JobRejectionError::SessionClients { count: 2 })) as Kind))]
+    #[case::no_max_duration(json!({"clients":["ev1_a"],"spec":{"benchmark":"session"}}), Some((|k| matches!(k, JobRejectionError::SessionMaxDuration { value } if value == "null")) as Kind))]
+    #[case::zero_max_duration(json!({"clients":["ev1_a"],"spec":{"benchmark":"session","max_duration":0}}), Some((|k| matches!(k, JobRejectionError::SessionMaxDuration { .. })) as Kind))]
+    #[case::max_duration_at_limit(json!({"clients":["ev1_a"],"spec":{"benchmark":"session","max_duration":MAX_SESSION_DURATION_SECS}}), None)]
+    #[case::max_duration_over_limit(json!({"clients":["ev1_a"],"spec":{"benchmark":"session","max_duration":MAX_SESSION_DURATION_SECS + 1}}), Some((|k| matches!(k, JobRejectionError::SessionMaxDuration { .. })) as Kind))]
+    #[case::fractional_max_duration(json!({"clients":["ev1_a"],"spec":{"benchmark":"session","max_duration":1.5}}), Some((|k| matches!(k, JobRejectionError::SessionMaxDuration { .. })) as Kind))]
+    #[case::string_max_duration(json!({"clients":["ev1_a"],"spec":{"benchmark":"session","max_duration":"3600"}}), Some((|k| matches!(k, JobRejectionError::SessionMaxDuration { .. })) as Kind))]
+    fn validate_job_checks_a_session(
+        #[case] body: Value,
+        #[case] expected: Option<Kind>,
+    ) -> anyhow::Result<()> {
+        let catalog = pipette_core::benchmark::with_session_entry(catalog()?)?;
+        let checked = validate_job(&body, None, &catalog, ModelCheck::none(), Timestamp::now());
+        match expected {
+            None => anyhow::ensure!(checked.is_ok(), "{checked:?}"),
+            Some(kind) => anyhow::ensure!(
+                checked.as_ref().err().is_some_and(kind),
+                "wrong verdict: {checked:?}"
+            ),
+        }
+        Ok(())
     }
 
     #[test]
@@ -8051,6 +8221,55 @@ mod tests {
         Ok(())
     }
 
+    /// [`cell_body`] taking `repetitions` reps, with no flags when `None`.
+    fn counted_body(cell: &str, repetitions: Option<u64>) -> Value {
+        let mut body = cell_body(cell, json!({}));
+        body["spec"]["benchmark_flags"] = repetitions.map_or(Value::Null, |count| {
+            json!({
+                "runtime_type": "llamacpp_cli_stock_tools",
+                "model_type": "gguf_text",
+                "benchmark_type": "prefill_throughput",
+                "repetitions": count,
+            })
+        });
+        body
+    }
+
+    /// The rep count is part of the cell, unlike the attempt limit: a revision
+    /// that changes it runs the cell again, even with `carry_across_limit`.
+    #[rstest]
+    #[case::lowered(Some(5), Some(3))]
+    #[case::set_on_a_run_with_none(None, Some(3))]
+    #[case::taken_off(Some(3), None)]
+    #[tokio::test]
+    async fn a_count_change_runs_the_cell_again(
+        #[case] before: Option<u64>,
+        #[case] after: Option<u64>,
+    ) -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let stores = stores_in(dir.path()).await?;
+        let (campaign, first) = campaign_of(
+            &stores,
+            vec![("a.json".to_owned(), counted_body("a", before))],
+        )
+        .await?;
+        let (_, done) = first.job_ids.first().context("one job")?.clone();
+        finish_job_with_success(&*stores.submissions, &*stores.todo, &done, "prefill").await?;
+
+        let revision = ingest_under(
+            &stores,
+            carrying_across_limit(&stores, &campaign, true).await?,
+            document()?,
+            vec![("a.json".to_owned(), counted_body("a", after))],
+        )
+        .await?;
+
+        let (_, placed) = revision.job_ids.first().context("one job")?;
+        assert_ne!(placed, &done);
+        assert_eq!(stores.todo.list_avail_entries().await?.len(), 1);
+        Ok(())
+    }
+
     /// `carry_across_limit` keeps a finished run only: a failed cell and a
     /// queued one each get a new job under the new limit.
     #[tokio::test]
@@ -10082,6 +10301,7 @@ mod tests {
             _job_id: &JobId,
             _client_id: &ClientId,
             _new_expiry: Timestamp,
+            _renewal: pipette_store::LeaseRenewal,
         ) -> anyhow::Result<pipette_store::RenewLeaseResult> {
             Err(self.unexpected.record("renew_lease"))
         }

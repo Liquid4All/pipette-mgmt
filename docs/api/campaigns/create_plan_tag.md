@@ -6,13 +6,6 @@ the campaign ([who may do what](../campaigns.md#who-may-do-what)), in any
 state: a tag does not move the campaign's plan, so a
 [locked or archived](update_campaign.md) campaign takes one too.
 
-The body is `CreatePlanTagRequest` ([the OpenAPI document](../../httpapi.md#15-the-openapi-document)):
-
-- `plan_id`: a plan whose manifest names this campaign.
-- `name`: 1 to 64 letters, digits, `.`, `_`, `-` or `/`, with no `..` or `//`
-  and no `.` or `/` at either end. Unique within the campaign.
-- `message`: why the plan is tagged, at most 4096 characters.
-
 The server adds the caller as `tagger` and the time as `created_at`. A tag made
 by `pipette-mgmt campaigns tag` has no `tagger`. No route changes, moves or
 deletes a tag. The campaign's delete removes its tags.
@@ -30,4 +23,4 @@ on each row of the [overview](get_campaign_overview.md)'s `history`, and as
 | 400 | The body is not JSON, names another field, or carries a bad `name`, an overlong `message` or a malformed `plan_id` |
 | 403 | The caller may not file into the campaign |
 | 404 | No such campaign, or the campaign filed no such plan |
-| 409 | The campaign already has a tag of that name |
+| 409 | The campaign already has a tag of that name. Or the route rejects a [session campaign](../campaigns.md#session-campaigns) |

@@ -522,6 +522,11 @@ pub struct ClientDetail {
     pub view: ClientListRow,
     /// `manage_clients` whose device scope reaches the device.
     pub may_administer: bool,
+    /// The caller and device meet the session eligibility checks. The server
+    /// enables sessions and the caller's session permission reaches the device.
+    /// The approved device holds `host_sessions` and `perform_work`.
+    /// The caller's session campaign, if it exists, is active.
+    pub may_open_session: bool,
     /// The device's backlog by campaign, counted for this response. The value
     /// is `null` if the server cannot count it.
     pub backlog_by_campaign: Option<BacklogByCampaign>,

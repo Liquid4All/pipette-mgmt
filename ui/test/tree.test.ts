@@ -31,7 +31,8 @@ describe("tree", () => {
     ]);
     expect(orgLink(other)).toBe("/app/orgs/beta");
     expect(serverLeaves(true, true, true, true).map((leaf) => leaf.href)).toEqual(
-      ["/app/orgs", "/app/server/users", "/app/server/devices", "/app/server/catalog", "/app/server/model-params", "/app/server/audit"]);
+      ["/app/orgs", "/app/server/users", "/app/server/devices", "/app/sessions",
+        "/app/server/catalog", "/app/server/model-params", "/app/server/audit"]);
   });
 
   test("a page reached by its organization's id marks the leaf its handle names", () => {
@@ -48,10 +49,11 @@ describe("tree", () => {
 
   test("leaves follow the reader's grants", () => {
     expect(orgLeaves(own, { roster: false, fleet: true, audit: false }).map((leaf) => leaf.label)).toEqual(
-      ["Campaigns", "Vault", "Benchmarks"]);
+      ["Campaigns", "Vault", "Benchmarks", "Devices"]);
     expect(orgLeaves(own, { roster: true, fleet: false, audit: true }).map((leaf) => leaf.label)).toEqual(
       ["Campaigns", "Vault", "Benchmarks", "Members", "Audit", "Settings"]);
-    expect(serverLeaves(false, true, false, false).map((leaf) => leaf.label)).toEqual(["Unclaimed devices", "Catalog"]);
+    expect(serverLeaves(false, true, false, false).map((leaf) => leaf.label)).toEqual(
+      ["Unclaimed devices", "Session history", "Catalog"]);
     expect(serverLeaves(false, false, true, false).map((leaf) => leaf.label)).toEqual(["Catalog", "Model params"]);
     expect(serverLeaves(false, false, false, true).map((leaf) => leaf.label)).toEqual(["Catalog", "Audit log"]);
     expect(serverLeaves(false, false, false, false).map((leaf) => leaf.label)).toEqual(["Catalog"]);

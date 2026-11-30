@@ -72,7 +72,7 @@
 </script>
 
 <PageHead title={route.benchmark_id} trail={page.data
-  ? [...orgTrail(page.data.org), { label: "Benchmarks", href: orgLink(page.data.org, "/benchmarks") }] : []} />
+  ? [...orgTrail(page.data.org, session.readsRoster), { label: "Benchmarks", href: orgLink(page.data.org, "/benchmarks") }] : []} />
 
 <Loaded of={page}>
   {#snippet children(entry)}

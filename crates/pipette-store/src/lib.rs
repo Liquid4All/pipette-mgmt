@@ -39,17 +39,17 @@ use pipette_core::user_preauth::{UserPreauthConsumeOutcome, UserPreauthKey, User
 use pipette_core::vault::{VaultImport, VaultObjectKey, VaultOwner, VaultResource};
 use pipette_core::warehouse::{JobMetrics, MetricRow};
 use pipette_plan_types::{
-    AuditActorKind, AuditEventId, AuditOutcome, AuditTarget, BenchmarkId, CachedArtifacts,
-    CampaignGroupId, CampaignGroupPolicy, CampaignId, ClientId, ClientOwner, ClientPreauthKeyId,
-    ExpiresAt, FirstClerkSignIn, IdError, JobId, ModelKey, OrgId, PlanId, PlanStatus, PlanTag,
-    PolicyRerun, PolicyRerunSummary, PublicKeyHex, RuntimeOutput, Sha256, Tag, UserId, UserKeyId,
-    UserPreauthKeyId, VaultResourceId,
-};
-use pipette_plan_types::{
-    AuditEvent, CatalogName, CatalogScope, DescriptorEntry, DescriptorEntryCreator,
+    AuditAction, AuditEvent, CatalogName, CatalogScope, DescriptorEntry, DescriptorEntryCreator,
     DescriptorEntryKind, DescriptorEntryState, DescriptorKind, DescriptorMember,
     DescriptorMemberKey, EntryError, FamilyLogo, FamilyLogoDigest, LogoUri, ModelFormat, ModelType,
     NonEmptyVec, QuantizationLabel, RunMark, RuntimeType,
+};
+use pipette_plan_types::{
+    AuditActorKind, AuditEventId, AuditOutcome, AuditTarget, BenchmarkId, CachedArtifacts,
+    CampaignGroupId, CampaignGroupPolicy, CampaignId, ClientId, ClientOwner, ClientPreauthKeyId,
+    ExpiresAt, FirstClerkSignIn, IdError, JobId, ModelKey, OrgId, PlanId, PlanStatus, PlanTag,
+    PolicyRerun, PolicyRerunSummary, PublicKeyHex, RuntimeOutput, SessionReadyReport, Sha256, Tag,
+    UserId, UserKeyId, UserPreauthKeyId, VaultResourceId,
 };
 
 /// Where a job sits in the pipeline. The variant names are the wire strings
@@ -1194,6 +1194,11 @@ fn a_flat_keyspace_leaf_names_an_id_only_verbatim() {
     });
 }
 
+/// The configured campaign store cannot file sessions.
+#[derive(Debug, thiserror::Error)]
+#[error("session filing requires PostgreSQL")]
+pub struct SessionFilingUnsupportedError;
+
 /// The campaign catalog: stable handles that point into [`PlanStore`]'s
 /// manifests. Its own trait as no maintenance pass touches it; on `[storage]`
 /// beside `plans/`, so a campaign cannot name a plan in another bucket.
@@ -1213,6 +1218,37 @@ pub trait CampaignStore: Send + Sync {
         }
         self.put_campaign(updated).await?;
         Ok(true)
+    }
+
+    /// Get or create the session campaign for the candidate's account and
+    /// organization. PostgreSQL enforces uniqueness and rejects regular
+    /// campaigns as candidates. Other stores return [`SessionFilingUnsupportedError`].
+    async fn session_campaign(&self, _candidate: &Campaign) -> anyhow::Result<Campaign> {
+        Err(SessionFilingUnsupportedError.into())
+    }
+
+    /// Read the session campaign for the account and organization, if it exists.
+    async fn find_session_campaign(
+        &self,
+        _user_id: &UserId,
+        _org_id: &OrgId,
+    ) -> anyhow::Result<Option<Campaign>> {
+        Err(SessionFilingUnsupportedError.into())
+    }
+
+    /// Advance a session campaign and finalize its creating plan in the same
+    /// transaction with its Requested audit event. Bind the job to
+    /// `required_org` if one was supplied. A lost campaign compare-and-set
+    /// leaves the plan creating.
+    async fn publish_session(
+        &self,
+        _read: &Campaign,
+        _updated: &Campaign,
+        _plan: &PlanManifest,
+        _required_org: Option<&OrgId>,
+        _requested: &AuditEvent,
+    ) -> anyhow::Result<bool> {
+        Err(SessionFilingUnsupportedError.into())
     }
 
     /// In creation order (UUIDv7 ids), with [`PlanStore::list_plans`]'s paging
@@ -1458,6 +1494,8 @@ pub struct AuditFilter {
     pub org_id: Option<OrgId>,
     pub outcomes: BTreeSet<AuditOutcome>,
     pub actor_kinds: BTreeSet<AuditActorKind>,
+    /// Omit session lifecycle events, which identify a fleet device.
+    pub hide_sessions: bool,
     /// The events naming this record as a target, or as the account or device
     /// that acted.
     pub record: Option<AuditTarget>,
@@ -1474,8 +1512,47 @@ impl AuditFilter {
             && (self.outcomes.is_empty() || self.outcomes.contains(&event.outcome))
             && (self.actor_kinds.is_empty() || self.actor_kinds.contains(&event.actor.kind()))
             && self.record.as_ref().is_none_or(names)
+            && self.admits_action(&event.action)
+    }
+
+    pub fn admits_action(&self, action: &AuditAction) -> bool {
+        !self.hide_sessions || !SESSION_ACTIONS.contains(&action.kind())
     }
 }
+
+/// The sessions that a history listing returns. An absent field matches every
+/// value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionFilter {
+    /// The session user.
+    pub user_id: Option<UserId>,
+    /// The device of the session.
+    pub client_id: Option<ClientId>,
+}
+
+impl SessionFilter {
+    /// Whether `event` is the Requested entry of a session that the filter
+    /// keeps.
+    pub fn admits(&self, event: &AuditEvent) -> bool {
+        let AuditAction::SessionRequested {
+            user_id, client_id, ..
+        } = &event.action
+        else {
+            return false;
+        };
+        self.user_id.as_ref().is_none_or(|wanted| wanted == user_id)
+            && self
+                .client_id
+                .as_ref()
+                .is_none_or(|wanted| wanted == client_id)
+    }
+}
+
+/// The action kinds of a session's audit entries.
+pub const SESSION_ACTIONS: [&str; 3] = ["session_requested", "session_started", "session_ended"];
+
+/// The entries that add a start or an end to a session history row.
+pub const SESSION_UPDATE_ACTIONS: [&str; 2] = ["session_started", "session_ended"];
 
 /// The audit log: append-only, read newest first, pruned by age. SQL keeps it;
 /// no object store does.
@@ -1496,6 +1573,22 @@ pub trait AuditStore: Send + Sync {
 
     /// How many events are from before `cutoff`: a prune's dry run.
     async fn count_before(&self, cutoff: Timestamp) -> anyhow::Result<u64>;
+
+    /// The Requested entries of the sessions that `filter` keeps, newest
+    /// first, older than `before`.
+    async fn list_session_requests(
+        &self,
+        filter: &SessionFilter,
+        before: Option<&AuditEventId>,
+        limit: NonZeroUsize,
+    ) -> anyhow::Result<AuditPage>;
+
+    /// The session entries ([`SESSION_ACTIONS`]) that name a job of `job_ids`,
+    /// oldest first.
+    async fn session_events(&self, job_ids: &[JobId]) -> anyhow::Result<Vec<AuditEvent>>;
+
+    /// The Started and Ended entries for `job_ids`, oldest first.
+    async fn session_updates(&self, job_ids: &[JobId]) -> anyhow::Result<Vec<AuditEvent>>;
 }
 
 /// The result when the store inserts a catalog entry. A live or tombstoned entry holds
@@ -3116,6 +3209,8 @@ pub enum RecycleResult {
     /// The job is back in `avail/`. A recycler that lost the race to another
     /// recycler of the same lease can also get this result.
     Recycled,
+    /// A delivered session was ended. Its expired lease remains for retirement.
+    RetiringSession,
     /// A benign race (the holder's submission, or a claim after another
     /// recycler), not a storage failure.
     Gone,
@@ -3125,8 +3220,72 @@ pub enum RecycleResult {
 pub enum RenewLeaseResult {
     /// Carries the job's `expires_at`, the other half of the renewed lease's key.
     Renewed(ExpiresAt),
+    RenewedSession(ExpiresAt),
     NotFound,
     WrongClient,
+    PastSessionLimit,
+}
+
+/// The result of [`TodoStore::report_session_ready`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionReadyResult {
+    Stored,
+    /// The client holds no live, delivered lease on the job.
+    NotFound,
+    /// Another client holds the lease.
+    WrongClient,
+    /// The client holds the lease of a job that is not a session.
+    NotSession,
+    PastSessionLimit,
+}
+
+/// Where a session job stands in the queue, from [`TodoStore::session_queue_state`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionQueueState {
+    /// The job is not in the queue: it ended or expired.
+    Gone,
+    /// The job waits for its device, or the device holds a pending grant.
+    Waiting,
+    /// The device holds a live, delivered lease. A lease from a build that did
+    /// not record its start time has no `leased_at`.
+    Leased {
+        leased_at: Option<Timestamp>,
+        ready: Option<SessionReadyReport>,
+    },
+    /// The wait, delivered lease, or session duration expired.
+    Lapsed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseRenewal {
+    Heartbeat,
+    Submission,
+}
+
+/// The kind of lease observed when listing the queue for settlement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseKind {
+    Benchmark,
+    PendingSession,
+    DeliveredSession,
+}
+
+#[derive(Debug)]
+pub struct LeaseToSettle {
+    pub lease: Lease,
+    pub kind: LeaseKind,
+}
+
+/// The current state of an exact lapsed session lease after the store rechecks it.
+#[derive(Debug)]
+pub enum LapsedSessionLease {
+    PendingGrant,
+    Delivered(serde_json::Value),
+}
+
+/// A delivered session retires at its first lost lease, whatever the benchmark limit.
+pub fn effective_lost_lease_limit(session: bool, benchmark_limit: usize) -> usize {
+    if session { 1 } else { benchmark_limit }
 }
 
 /// The result of [`TodoStore::claim_for_client`].
@@ -3144,14 +3303,15 @@ pub enum ClaimOutcome {
         lease: Lease,
         body: serde_json::Value,
     },
-    /// The client's live lease, withheld: its job reached the lost-lease limit.
-    Withheld(Lease),
+    /// The client's live lease, withheld: its job reached `limit` lost leases.
+    Withheld { lease: Lease, limit: usize },
     Granted {
         lease: Lease,
         body: serde_json::Value,
         affinity: ClaimAffinity,
+        session: bool,
     },
-    /// The client holds no live lease and no eligible job is free.
+    /// No job can be returned, including while a session grant is pending.
     Empty,
 }
 
@@ -3194,6 +3354,7 @@ pub enum ReclaimOutcome {
     /// The client held the job, and the lease runs to the new expiry.
     Renewed,
     LeasedElsewhere,
+    PastSessionLimit,
     /// The job was free, and the client holds a new lease on it.
     Granted {
         lease: Lease,
@@ -3296,6 +3457,25 @@ pub trait TodoStore: Send + Sync {
     /// [`Self::leases_for_client`] when the client is known.
     async fn list_leases(&self) -> anyhow::Result<Vec<Lease>>;
 
+    /// List leases with their job kind in one read. With a client, read only
+    /// that client's leases. Backends without sessions list benchmark leases.
+    async fn leases_for_settlement(
+        &self,
+        client: Option<&ClientId>,
+    ) -> anyhow::Result<Vec<LeaseToSettle>> {
+        let leases = match client {
+            Some(client) => self.leases_for_client(client).await?,
+            None => self.list_leases().await?,
+        };
+        Ok(leases
+            .into_iter()
+            .map(|lease| LeaseToSettle {
+                lease,
+                kind: LeaseKind::Benchmark,
+            })
+            .collect())
+    }
+
     /// For the idempotent `claim` path: hands a re-polling client back its job
     /// without renewing the lease.
     async fn get_leased(
@@ -3306,14 +3486,43 @@ pub trait TodoStore: Send + Sync {
         lease_expiry: Timestamp,
     ) -> anyhow::Result<Option<serde_json::Value>>;
 
-    /// Heartbeat: atomically rename the client's lease to `new_expiry`. The
-    /// store finds the lease itself; the job's `expires_at` is carried across.
+    /// Atomically renew the client's lease to `new_expiry`. An expired session
+    /// lease cannot renew. A live session past its hard limit can renew for
+    /// submission only. The job's `expires_at` is carried across.
     async fn renew_lease(
         &self,
         job_id: &JobId,
         client_id: &ClientId,
         new_expiry: Timestamp,
+        renewal: LeaseRenewal,
     ) -> anyhow::Result<RenewLeaseResult>;
+
+    /// Store the ready report with the client's live, delivered lease for
+    /// `job_id`. Replace any earlier report for that lease. The store discards
+    /// the report when the lease ends. Backends without sessions store nothing.
+    async fn report_session_ready(
+        &self,
+        _job_id: &JobId,
+        _client_id: &ClientId,
+        _report: &SessionReadyReport,
+    ) -> anyhow::Result<SessionReadyResult> {
+        Ok(SessionReadyResult::NotFound)
+    }
+
+    /// Where the session job `job_id` stands in the queue. Backends without
+    /// sessions hold no session job.
+    async fn session_queue_state(&self, _job_id: &JobId) -> anyhow::Result<SessionQueueState> {
+        Ok(SessionQueueState::Gone)
+    }
+
+    /// Read the exact expired session lease for retirement. A backend with
+    /// locking waits for any in-flight renewal before accepting the lease.
+    async fn get_lapsed_session_lease(
+        &self,
+        _lease: &Lease,
+    ) -> anyhow::Result<Option<LapsedSessionLease>> {
+        Ok(None)
+    }
 
     /// Idempotent.
     async fn delete_lease(
@@ -3336,10 +3545,14 @@ pub trait TodoStore: Send + Sync {
     ) -> anyhow::Result<ClaimResult>;
 
     /// Returns the client's live lease or grants a lease on a free eligible job. A free
-    /// job is unexpired and not denied to the client. The job with the soonest deadline
-    /// wins, at random within that deadline. A hand-back keeps the lease expiry. If
-    /// `lost_lease_limit` exceeds zero, a returned lease counts as lost. The server
-    /// withholds the job when its loss count reaches the limit. The caller first checks
+    /// job is unexpired and has no denial for the client. A backend that marks
+    /// session jobs checks that the client holds both `perform_work` and
+    /// `host_sessions` when granting a new session lease. It ranks session jobs
+    /// ahead of other jobs. Within each tier, the soonest deadline wins. The
+    /// final tie-break is random. A hand-back keeps the lease expiry. If
+    /// the job's lost-lease limit exceeds zero, a returned lease counts as lost. The
+    /// server withholds the job when its loss count reaches the limit. The limit is
+    /// one for a session job and `lost_lease_limit` for every other job. The caller first checks
     /// access on [`ClaimOutcome::CheckHeldLease`], then retries with `checked_lease`.
     /// A changed lease requires another check before it counts as lost.
     /// A new lease never goes to
@@ -3373,13 +3586,24 @@ pub trait TodoStore: Send + Sync {
         now: Timestamp,
     ) -> anyhow::Result<ClaimOutcome>;
 
+    /// Make an exact session reservation deliverable after the claim checks
+    /// pass. False means the reservation is gone, expired, or invalidated.
+    async fn confirm_session_grant(
+        &self,
+        _lease: &Lease,
+        _started_at: Timestamp,
+    ) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+
     /// Renews the client's lease on `job_id` to `lease_expiry`. If the client
     /// does not hold the job, leases the job to it on the conditions of
     /// [`Self::claim_for_client`]. The renewal comes first, so a held job may
     /// run past its `expires_at`. A client that holds another live lease gets
     /// [`ReclaimOutcome::Refused`]. The default runs the steps one call at a
     /// time. A backend with transactions runs them as one. Other lapsed leases
-    /// are settled first, using `lost_lease_limit`. A terminal job or pending
+    /// are settled first, using `lost_lease_limit`. Reclaim only renews an
+    /// live session lease within its hard limit. A terminal job or pending
     /// repair returns [`ReclaimOutcome::SettlementRequired`] for the caller to
     /// resolve before retrying. The named job remains available for renewal.
     async fn reclaim_for_client(
@@ -3409,8 +3633,8 @@ pub trait TodoStore: Send + Sync {
     async fn restamp_avail_deadlines(&self, now: Timestamp) -> anyhow::Result<u64>;
 
     // ── leased/ → avail/ (lease recycle) ────────────────────────────────────
-    /// Atomic rename back to the exact key the job was claimed from; a pure
-    /// rename, so it cannot fail on a malformed body.
+    /// Release an exact lease. A delivered session stays expired for retirement.
+    /// Other jobs return to their available key without decoding the body.
     async fn recycle_lease(
         &self,
         job_id: &JobId,

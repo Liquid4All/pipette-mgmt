@@ -1,5 +1,6 @@
 //! The work queue a device drives: `POST /plans/claim`,
-//! `PUT /plans/{job_id}/heartbeat` and `POST /plans/{job_id}/reclaim`.
+//! `PUT /plans/{job_id}/heartbeat`, `POST /plans/{job_id}/reclaim` and
+//! `PUT /plans/{job_id}/ready`.
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -18,12 +19,14 @@ use pipette_pipeline::org_catalog::server_catalog;
 use pipette_pipeline::queue_maintenance::{client_tags, settle_expired_lease};
 use pipette_plan_types::{
     AuditTarget, CachedArtifacts, ClaimAnswer, ClaimRequest, ClaimedJob, ClientId, ExpiresAt,
-    FailureCode, JobId, UndecodableClaim,
+    FailureCode, JobId, SessionReadyReport, UndecodableClaim,
 };
 use pipette_store::{
-    ClaimAffinity, ClaimOutcome, ReclaimOutcome, RenewLeaseResult, SubmissionStore, TodoStore,
+    ClaimAffinity, ClaimOutcome, LeaseRenewal, ReclaimOutcome, RenewLeaseResult,
+    SessionReadyResult, SubmissionStore, TodoStore,
 };
 
+use crate::api_v1::sessions::checked_ready_report;
 use crate::audit::Audit;
 use crate::auth::WorkingClient;
 use crate::client::benchmarks::submissions::own_leased_body;
@@ -90,18 +93,18 @@ async fn settle_lapsed_leases(
 ) -> Result<(), AppError> {
     let todo = state.todo_store.as_ref();
     let leases = todo
-        .leases_for_client(client_id)
+        .leases_for_settlement(Some(client_id))
         .await
         .map_err(|e| AppError::internal(e.context("failed to read the client's leases")))?;
     // A listing can surface both keys of a renewal rename; the job is then live.
     let live: HashSet<&JobId> = leases
         .iter()
-        .filter(|lease| lease.lease_expiry > now)
-        .map(|lease| &lease.job_id)
+        .filter(|entry| entry.lease.lease_expiry > now)
+        .map(|entry| &entry.lease.job_id)
         .collect();
-    let lapsed: Vec<&Lease> = leases
+    let lapsed: Vec<_> = leases
         .iter()
-        .filter(|lease| !live.contains(&lease.job_id) && Some(&lease.job_id) != except)
+        .filter(|entry| !live.contains(&entry.lease.job_id) && Some(&entry.lease.job_id) != except)
         .collect();
     if lapsed.is_empty() {
         return Ok(());
@@ -116,12 +119,12 @@ async fn settle_lapsed_leases(
         .map_err(|e| {
             AppError::internal(e.context("failed to load the catalog to settle a lapsed lease"))
         })?;
-    for lease in lapsed {
+    for entry in lapsed {
         let outcome = settle_expired_lease(
             todo,
             &*state.submission_store,
             &catalog,
-            lease,
+            entry,
             state.config.plan_lost_lease_limit,
             now,
         )
@@ -129,7 +132,7 @@ async fn settle_lapsed_leases(
         .map_err(|e| AppError::internal(e.context("failed to settle the lapsed lease")))?;
         tracing::info!(
             client_id = %client_id,
-            job_id = %lease.job_id,
+            job_id = %entry.lease.job_id,
             outcome = ?outcome,
             "lapsed own lease settled before a new lease"
         );
@@ -449,7 +452,7 @@ async fn claim_timed(
             .await
             .map_err(|e| AppError::internal(e.context("failed to claim a job")))?;
         timing.transaction_ms += elapsed_ms(transaction);
-        let (lease, body, handed_back, check_held, affinity) = match outcome {
+        let (lease, body, handed_back, check_held, affinity, session) = match outcome {
             ClaimOutcome::SettlementRequired => {
                 settle_lapsed_leases(state, client_id, None, now).await?;
                 continue;
@@ -458,7 +461,7 @@ async fn claim_timed(
                 audit.unchanged();
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
-            ClaimOutcome::Withheld(lease) => {
+            ClaimOutcome::Withheld { lease, limit } => {
                 tracing::Span::current().record("job_id", tracing::field::display(&lease.job_id));
                 audit
                     .involve(
@@ -477,13 +480,14 @@ async fn claim_timed(
                 );
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
-            ClaimOutcome::CheckHeldLease { lease, body } => (lease, body, true, true, None),
-            ClaimOutcome::HandedBack { lease, body } => (lease, body, true, false, None),
+            ClaimOutcome::CheckHeldLease { lease, body } => (lease, body, true, true, None, false),
+            ClaimOutcome::HandedBack { lease, body } => (lease, body, true, false, None, false),
             ClaimOutcome::Granted {
                 lease,
                 body,
                 affinity,
-            } => (lease, body, false, false, Some(affinity)),
+                session,
+            } => (lease, body, false, false, Some(affinity), session),
         };
         tracing::Span::current().record("job_id", tracing::field::display(&lease.job_id));
 
@@ -548,8 +552,17 @@ async fn claim_timed(
             );
             u64::try_from(lease.lease_expiry.duration_since(now).as_secs()).unwrap_or(0)
         } else {
+            if session
+                && (!todo.confirm_session_grant(&lease, now).await.map_err(|e| {
+                    AppError::internal(e.context("failed to confirm the session grant"))
+                })? || lease.lease_expiry <= Timestamp::now())
+            {
+                audit.unchanged();
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            }
             tracing::info!(
                 %lease_expiry,
+                session,
                 affinity = affinity.map(ClaimAffinity::as_str),
                 cache_source = if cached.is_some() { "advertised" } else { "last_grant" },
                 "job claimed"
@@ -595,18 +608,77 @@ pub async fn heartbeat(
     refuse_renewal_out_of_vault_reach(&state, client_id, &job_id, now).await?;
 
     match todo
-        .renew_lease(&job_id, client_id, new_expiry)
+        .renew_lease(&job_id, client_id, new_expiry, LeaseRenewal::Heartbeat)
         .await
         .map_err(|e| AppError::internal(e.context("failed to renew the lease during heartbeat")))?
     {
-        RenewLeaseResult::Renewed(_) => Ok(StatusCode::OK.into_response()),
+        RenewLeaseResult::Renewed(_) | RenewLeaseResult::RenewedSession(_) => {
+            Ok(StatusCode::OK.into_response())
+        }
         RenewLeaseResult::NotFound => Ok(StatusCode::NOT_FOUND.into_response()),
+        RenewLeaseResult::PastSessionLimit => {
+            tracing::warn!(
+                reason = "hard_limit",
+                "refused heartbeat: the session is past its hard limit"
+            );
+            Ok(StatusCode::CONFLICT.into_response())
+        }
         RenewLeaseResult::WrongClient => {
             tracing::warn!(
                 reason = "leased_elsewhere",
                 "refused heartbeat: the job is leased to another client"
             );
             Ok(StatusCode::CONFLICT.into_response())
+        }
+    }
+}
+
+// PUT /plans/{job_id}/ready
+pub async fn report_ready(
+    State(state): State<AppState>,
+    WorkingClient(client): WorkingClient,
+    ApiPath(Parsed(job_id)): ApiPath<Parsed<JobId>>,
+    ApiJson(report): ApiJson<SessionReadyReport>,
+) -> Result<Response, AppError> {
+    let client_id = &client.client_id;
+    tracing::Span::current().record("job_id", tracing::field::display(&job_id));
+    let report = checked_ready_report(report).map_err(|reason| {
+        tracing::warn!(reason, "session ready report refused: a field is invalid");
+        AppError::BadRequest(reason.into())
+    })?;
+    let result = state
+        .todo_store
+        .report_session_ready(&job_id, client_id, &report)
+        .await
+        .map_err(|e| AppError::internal(e.context("failed to store the session ready report")))?;
+    match result {
+        SessionReadyResult::Stored => {
+            tracing::info!(
+                address = %report.address,
+                port = report.port.get(),
+                login = %report.login,
+                "session ready report stored"
+            );
+            Ok(StatusCode::OK.into_response())
+        }
+        SessionReadyResult::NotFound => Err(AppError::NotFound(format!(
+            "this client holds no live session lease on job {job_id}"
+        ))),
+        SessionReadyResult::WrongClient => {
+            tracing::warn!("session ready report refused: the job is leased to another client");
+            Err(AppError::Conflict(format!(
+                "job {job_id} is leased to another client"
+            )))
+        }
+        SessionReadyResult::NotSession => {
+            tracing::warn!("session ready report refused: the job is not a session");
+            Err(AppError::Conflict(format!("job {job_id} is not a session")))
+        }
+        SessionReadyResult::PastSessionLimit => {
+            tracing::warn!("session ready report refused: the session is past its hard limit");
+            Err(AppError::Conflict(format!(
+                "the session of job {job_id} is past its hard limit"
+            )))
         }
     }
 }
@@ -666,6 +738,13 @@ pub async fn reclaim(
                 Ok(StatusCode::CONFLICT.into_response())
             }
             ReclaimOutcome::Refused => Ok(StatusCode::NOT_FOUND.into_response()),
+            ReclaimOutcome::PastSessionLimit => {
+                tracing::warn!(
+                    reason = "hard_limit",
+                    "refused reclaim: the session is past its hard limit"
+                );
+                Ok(StatusCode::CONFLICT.into_response())
+            }
             ReclaimOutcome::Granted { lease, body } => {
                 if revert_claim_if_void(todo, &*state.submission_store, &lease).await? {
                     return Ok(StatusCode::NOT_FOUND.into_response());

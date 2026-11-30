@@ -17,6 +17,7 @@ intro per tag:
 - [Campaigns](api/campaigns.md): campaigns, filing their plans and their revisions
 - [Campaign groups](api/campaign-groups.md): campaigns of one owner listed together, and their policies
 - [Plans](api/plans.md): checking, reading and cancelling plans and their jobs
+- [Sessions](api/sessions.md): remote access to one device for one person
 - [Vault](api/vault.md): private models and runtimes
 - [Model parameters](api/model-params.md): the parameter counts scoring reads for each model
 - [Descriptor catalog](api/descriptor-catalog.md): readable names for runtime and model descriptors
@@ -449,7 +450,7 @@ echoed here. They are visible through the `device_*` fields themselves.
 `tags` is read-only and always present (`[]` when the client is untagged). Tags
 are assigned by an operator on the mgmt side (`pipette-mgmt clients tag …`); a
 client cannot set them via `POST /clients/register` or `PATCH /clients/me`. See
-[authentication.md §7](authentication.md#7-client-tags).
+[Device administration: Client tags](api/devices.md#client-tags).
 
 `permissions` is read-only and always present (`[]` when the client holds none).
 It is the stored set, sorted: the operations the client may call, plus any
@@ -491,8 +492,8 @@ new profile reaches job offers within one cron interval
 
 A device-profile change **voids the client's standing in the queue**: jobs are
 matched against the profile, so the server relinquishes every lease the client
-holds (each job returns to the queue) and refuses all plan operations until the
-reindex completes. `claim` returns `204`, and `heartbeat`, `reclaim`, and
+holds and refuses all plan operations until the reindex completes. Benchmarks
+can return to the queue. Delivered sessions end. `claim` returns `204`, and `heartbeat`, `reclaim`, and
 plan-attached submissions return `404` (see §2.7.3, §2.10, §2.11).
 
 Only the server can tell whether a PATCH actually *changed* the profile. The
@@ -587,8 +588,15 @@ is served the public catalog, an approved client or an active
 user its organization's private entries as well. A disabled user is refused
 with `403` as it is everywhere.
 
+The server adds the built-in [`session` entry](benchmarks.md#215-session) to
+the public catalog. It returns session entries only to approved devices that
+hold `host_sessions`. Every other reader gets a catalog without session entries
+and an empty list when filtering by `type=session`.
+
 The response carries an `ETag`, the quoted SHA-256 of its body. A request whose
 `If-None-Match` names that tag is answered `304 Not Modified` with no body.
+Catalog reads send `Cache-Control: private, no-cache`, including `304`
+responses and by-ID misses. A private cache must revalidate before reuse.
 
 #### 2.5.1. Query parameters
 
@@ -620,7 +628,8 @@ rule [§2.5](#25-get-benchmarks) states: the public catalog is consulted first,
 then, for a signed caller that belongs to an organization, that organization's
 own keyspace. A private entry is served to its organization's principals and
 reads as `404` to everyone else, the same `404` an unknown id draws, so the id
-discloses nothing. For `eval`
+discloses nothing. For session entries, the server returns the same `404` to
+readers other than approved devices that hold `host_sessions`. For `eval`
 benchmarks, samples are fetched from the evals server and included in the
 response. Parameters come from the local catalog. The `ETag` and `304` rule of
 [§2.5](#25-get-benchmarks) applies here too.
@@ -629,7 +638,7 @@ For `vl_spec_decode`, `vlm_eval` and `asr_eval` benchmarks the response carries
 a `dataset` object instead: the catalog's pin plus the `url` the corpus
 downloads from ([§2.15](#215-get-datasetsbenchmark_id)). It is read from the
 local catalog like any parameter (see
-[benchmarks.md §2.8.1](benchmarks.md#281-the-dataset-object),
+[dataset-delivery.md](dataset-delivery.md#a-git-pin),
 [§2.9](benchmarks.md#the-samples-a-device-runs-the-corpus) and
 [§2.12](benchmarks.md#the-samples-a-device-runs-the-asr-eval-corpus)). A
 `vlm_eval`'s and an `asr_eval`'s samples are not inline: each image would cross
@@ -671,9 +680,7 @@ Each sample is `{id, messages}`, and each message exactly `{role, content}`:
 `role` is `system`, `user` or `assistant`, and `content` a string or an array
 of `{"type": "text", "text"}` and `{"type": "image_url", "image_url": {"url"}}`
 parts (the vision messages a `vlm_eval`'s corpus rebuilds). An upstream sample with any other role
-or part type answers `502`. A `vlm_eval`'s `parameter_lmms_task` is one of
-`mme`, `mmstar`, `ocrbench`, `mmmu_val`, `realworldqa`, `mmbench_en_dev`,
-`pope`, or a newer task kept as written. A `vlm_eval` that sets
+or part type answers `502`. A `vlm_eval` that sets
 `parameter_prompt_profile` is served its samples in that model family's
 wording ([benchmarks.md](benchmarks.md#29-vlm-eval-accuracy)), and the field
 is omitted when it names none.
@@ -681,28 +688,15 @@ is omitted when it names none.
 An `asr_eval` carries **no `samples`**, and its entry is served as it is, with
 no upstream call, so a fetch and its `304` revalidation read no audio: its
 clips are its corpus, which a working client downloads from
-[§2.15](#215-get-datasetsbenchmark_id). Their count is the entry's own
-`parameter_sample_count`. Every `asr_eval` entry is private to an
-organization (its datasets may not be redistributed), so only that
-organization's principals read it. Its sampling fields are an eval's, plus
-`parameter_prompt_profile` (always present), `parameter_num_beams`,
-`parameter_beam_repetition_penalty` and `parameter_beam_length_penalty`
-([benchmarks.md](benchmarks.md#212-asr-eval-error-rate)).
+[§2.15](#215-get-datasetsbenchmark_id). Its parameters and why it is private
+are [benchmarks.md §2.12](benchmarks.md#212-asr-eval-error-rate).
 
 Each sampling field is **omitted, not null**, when the entry pins nothing, and
-the client applies its own default for that knob; an `asr_eval`'s is its
-prompt profile's card value, which pipette-plan-types resolves
-([benchmarks.md](benchmarks.md#212-asr-eval-error-rate)). See
-[benchmarks.md §2.5](benchmarks.md#25-eval-accuracy) for the fallbacks and for
-how `parameter_seed` derives a per-attempt seed: an entry's sample `<id>#k`
-draws with `parameter_seed + k` modulo `2^32`, and `<id>` alone with
-`parameter_seed`. A `vlm_eval` or `asr_eval` entry with
-`parameter_seed_rule = "per_sample_sha256"` sends each sample instead the
-first four bytes, read big-endian, of the SHA-256 of the UTF-8
-bytes of `<parameter_seed>|<sample id>`, the seed in decimal and the id as
-served, suffix included: seed `0` and `élément-3#1` give `1252465368`, seed
-`7` and `图像-2` give `225674150`
-([benchmarks.md](benchmarks.md#29-vlm-eval-accuracy)).
+the client applies its own default for that setting. The fallbacks and how
+`parameter_seed` derives each sample's seed are
+[benchmarks.md §2.5](benchmarks.md#25-eval-accuracy),
+[§2.9](benchmarks.md#29-vlm-eval-accuracy) and
+[§2.12](benchmarks.md#212-asr-eval-error-rate).
 
 and for `vl_spec_decode` benchmarks:
 
@@ -725,8 +719,7 @@ Throughput benchmark:
 ```
 
 A speculative-decoding benchmark carries its `dataset` as
-[benchmarks.md §2.8.1](benchmarks.md#281-the-dataset-object) shows it, plus
-`url`.
+[dataset-delivery.md](dataset-delivery.md#a-git-pin) shows it, plus `url`.
 
 Eval benchmark:
 
@@ -872,25 +865,25 @@ or byte count is not negative, and a token or turn count is a positive `i32`.
 | `device_android_cpuset` | string or null | no | Android only. The cpuset cgroup the benchmark process ran under (`/top-app`, `/foreground`, `/moderate`, …); surfaces OEM scheduling demotion |
 | `device_android_cpu_affinity_list` | string or null | no | Android only. Allowed CPU list in Linux CPU-list syntax (e.g. `0-5`, `0-3,6-7`) |
 | `device_android_cpu_affinity_excludes_top_tier` | bool or null | no | Android only. True when the highest-frequency core tier is absent from the allowed set (the demotion signal) |
-| `device_hardware_readings` | string or null | no | What the device's sensors reported around each measured rep, in the records the OS returned, as a JSON array in a **string**. Opaque: never refuses a submission, nothing looks inside an element or groups, matches, or scores on it, and stored as sent, but a value over 128 KiB keeps only its last elements that fit, and one that is not a JSON array is dropped. The recommended shape is in [design/device-telemetry.md](design/device-telemetry.md) ([why](storage.md#device_hardware_readings--device_os_throttling_readings--readiness_gate_waits)) |
+| `device_hardware_readings` | string or null | no | What the device's sensors reported around each measured rep, in the records the OS returned, as a JSON array in a **string**. Opaque: never refuses a submission, nothing looks inside an element or groups, matches, or scores on it, and stored as sent, but a value over 128 KiB keeps only its last elements that fit, and one that is not a JSON array is dropped. The recommended shape is in [client-integration.md §12](client-integration.md#12-device-telemetry) ([why](warehouse.md#device_hardware_readings--device_os_throttling_readings--readiness_gate_waits)) |
 | `device_os_throttling_readings` | string or null | no | What the OS or firmware reported about its own throttling around each rep: states, levels, bitmasks, headroom. Same rules as `device_hardware_readings` |
 | `readiness_gate_waits` | string or null | no | What the client's readiness gate reported before each rep. Same rules as `device_hardware_readings`, but cut at 8 KiB |
 | `model_name` | string or null | no | Optional grouping label (e.g. `"llama-3.2-1b"`); `model_descriptor` is the model's identity |
 | `model_quant` | string or null | no | Optional quantization label for the primary artifact (e.g. `"q4_0"`); per-piece quant lives in `model_descriptor` |
-| `model_descriptor` | string (JSON) or null | no | Full, lossless model specification as a JSON **string**. Handles single- and multi-artifact models. Opaque to the server: schema never interpreted, only key-order/whitespace normalized. When present, must be valid JSON (`400` otherwise). Recommended shape: the serialized `pipette-plan-types` `Model` variant ([examples](storage.md#model_descriptor--runtime_descriptor)) |
-| `model_flags` | string or null | no | Opaque configuration affecting model behavior. Typically a JSON string going forward (e.g. `{"enable_thinking":true}`) but a plain string is equally valid; never validated or interpreted. Key-order/whitespace normalized when it parses as JSON, stored trimmed-but-verbatim when it doesn't ([why](storage.md#model_flags--runtime_flags)) |
+| `model_descriptor` | string (JSON) or null | no | Full, lossless model specification as a JSON **string**. Handles single- and multi-artifact models. Opaque to the server: schema never interpreted, only key-order/whitespace normalized. When present, must be valid JSON (`400` otherwise). Recommended shape: the serialized `pipette-plan-types` `Model` variant ([examples](warehouse.md#model_descriptor--runtime_descriptor)) |
+| `model_flags` | string or null | no | Opaque configuration affecting model behavior. Typically a JSON string going forward (e.g. `{"enable_thinking":true}`) but a plain string is equally valid; never validated or interpreted. Key-order/whitespace normalized when it parses as JSON, stored trimmed-but-verbatim when it doesn't ([why](warehouse.md#model_flags--runtime_flags)) |
 | `model_params_total_millions` | int or null | no | Total parameter count in millions; positive `i32`. The scorer prefers the value from the model parameter table |
 | `model_params_active_millions` | int or null | no | Active parameter count in millions; positive `i32`, must be ≤ `model_params_total_millions` |
 | `runtime_name` | string or null | no | Optional grouping label (e.g. `"llama.cpp"`); `runtime_descriptor` is the runtime's identity |
 | `runtime_version` | string or null | no | Optional version label (e.g. `"b5000"`), stored verbatim and never interpreted |
-| `runtime_descriptor` | string (JSON) or null | no | Full, lossless runtime specification as a JSON **string**, version baked in. Opaque to the server and normalized like `model_descriptor`. When present, must be valid JSON (`400` otherwise). Recommended shape: the serialized `pipette-plan-types` `Runtime` variant ([examples](storage.md#model_descriptor--runtime_descriptor)) |
-| `runtime_flags` | string or null | no | Opaque configuration affecting the runtime itself. Typically a JSON string going forward but a plain string is equally valid; never validated or interpreted. Normalized exactly like `model_flags` ([why](storage.md#model_flags--runtime_flags)) |
-| `benchmark_flags` | string (JSON) or null | no | The harness configuration the run executed under (readiness gating, timeouts, loop detection) as a JSON **string**. Opaque to the server: schema never interpreted, only key-order/whitespace normalized like `model_descriptor`. When present, must be a valid JSON object (`400` otherwise). The readiness block is resolved, not authored: a readiness setting the plan left unset is submitted as the value the run used, never `null`. The timeouts (`http_timeout_seconds`, `attempt_timeout_seconds`) are submitted as the plan set them and omitted when it set none, so a run on the client's default keeps grouping with older rows ([why](storage.md#benchmark_flags)) |
-| `client_configuration` | string (JSON) or null | no | The environment the client forwarded into the runtime process it spawned, as a JSON **string**: `{"envs":[...]}`. Opaque and stored verbatim, unlike `benchmark_flags`, which is normalized and hashed. When present, must be a valid JSON object (`400` otherwise). Absent, not null, when the client had no entry for the runtime it ran ([why](storage.md#client_configuration)) |
+| `runtime_descriptor` | string (JSON) or null | no | Full, lossless runtime specification as a JSON **string**, version baked in. Opaque to the server and normalized like `model_descriptor`. When present, must be valid JSON (`400` otherwise). Recommended shape: the serialized `pipette-plan-types` `Runtime` variant ([examples](warehouse.md#model_descriptor--runtime_descriptor)) |
+| `runtime_flags` | string or null | no | Opaque configuration affecting the runtime itself. Typically a JSON string going forward but a plain string is equally valid; never validated or interpreted. Normalized exactly like `model_flags` ([why](warehouse.md#model_flags--runtime_flags)) |
+| `benchmark_flags` | string (JSON) or null | no | The harness configuration the run executed under (readiness gating, timeouts, loop detection) as a JSON **string**. Opaque to the server: schema never interpreted, only key-order/whitespace normalized like `model_descriptor`. When present, must be a valid JSON object (`400` otherwise). The readiness block is resolved, not authored: a readiness setting the plan left unset is submitted as the value the run used, never `null`. The timeouts (`http_timeout_seconds`, `attempt_timeout_seconds`) are submitted as the plan set them and omitted when it set none, so a run on the client's default keeps grouping with older rows ([why](warehouse.md#benchmark_flags)) |
+| `client_configuration` | string (JSON) or null | no | The environment the client forwarded into the runtime process it spawned, as a JSON **string**: `{"envs":[...]}`. Opaque and stored verbatim, unlike `benchmark_flags`, which is normalized and hashed. When present, must be a valid JSON object (`400` otherwise). Absent, not null, when the client had no entry for the runtime it ran ([why](warehouse.md#client_configuration)) |
 | `runtime_cpu_variant` | string or null | no | Runtime-selected CPU kernel variant, interpreted per `runtime_name`; for llama.cpp/ggml the `ggml-cpu-<tag>` variant (e.g. `"armv8.2_1"`, `"apple_m2_m3"`). Null on single-static-backend builds |
 | `client_version` | string or null | no | Version of the **client build** that produced the run: the harness, not the inference runtime it drove (`runtime_version`). Opaque to the server: stored verbatim, never parsed, ordered, or compared. Must be non-blank when present (`400` otherwise) |
-| `device_time_ms` | int or null | no | The milliseconds that the device spent on the claimed job. Stored as sent, and nothing scores on it. Must be from 0 to 9223372036854775807 (`i64::MAX`) (`400` otherwise). Null if the client does not measure the time ([why](storage.md#device_time_ms)) |
-| `client_extras` | string (JSON) or null | no | Anything the client reports that no other field names, as a JSON **string** holding an object. Opaque: stored verbatim, and nothing groups, matches, or scores on it. When present, must be a valid JSON object of at most 16 KiB (`400` otherwise) ([why](storage.md#client_extras)). Three keys are read: an `asr_throughput` or `asr_max_memory` success must carry `asr_context_sizing` (`exact`, `upper_bound` or `pinned`), an `asr_throughput` one also `asr_audio_tokens_source` (`calibrated` or `measured`), and either must carry `asr_beyond_model_audio_limit` (a boolean); mgmt stores them again as typed observation columns ([benchmarks.md §2.10](benchmarks.md#210-asr-throughput)) |
+| `device_time_ms` | int or null | no | The milliseconds that the device spent on the claimed job. Stored as sent, and nothing scores on it. Must be from 0 to 9223372036854775807 (`i64::MAX`) (`400` otherwise). Null if the client does not measure the time ([why](warehouse.md#device_time_ms)) |
+| `client_extras` | string (JSON) or null | no | Anything the client reports that no other field names, as a JSON **string** holding an object. Opaque: stored verbatim, and nothing groups, matches, or scores on it. When present, must be a valid JSON object of at most 16 KiB (`400` otherwise) ([why](warehouse.md#client_extras)). Three keys are read: an `asr_throughput` or `asr_max_memory` success must carry `asr_context_sizing` (`exact`, `upper_bound` or `pinned`), an `asr_throughput` one also `asr_audio_tokens_source` (`calibrated` or `measured`), and either must carry `asr_beyond_model_audio_limit` (a boolean); mgmt stores them again as typed observation columns ([benchmarks.md §2.10](benchmarks.md#210-asr-throughput)) |
 | `runtime_stdout` | string or null | no | What the runtime wrote to stdout: the subprocess the client spawned, or the app itself when the runtime runs in-process. The server keeps the last 1 MiB and starts a cut text with `…`. `""` records that the process printed nothing, which absent does not. Stored apart from the submission, and returned by no route ([storage.md §4.2](storage.md#42-runtime-output)) |
 | `runtime_stderr` | string or null | no | The same for stderr |
 | `observation_max_swap_bytes` | int or null | no | Most the kernel held of the run in swap at once, in bytes. Every benchmark type but `eval` reports it. A term of its own: not part of `observation_max_host_bytes`, and never added to it. Must not be negative (`400` otherwise). A value of `0` is a real reading: the platform sampled swap and the run stayed resident. Null means nothing sampled it |
@@ -993,7 +986,8 @@ separate "already submitted" check. (A held submission binds no lease; see
 - Once the first submission has completed the job, the lease no longer exists,
   so a repeat submission is refused with `404` (the claim-binding row in
   §2.7.3). That `404` means the earlier attempt landed: a following `reclaim`
-  also `404`s.
+  also `404`s. A session can also get `404` at lease expiry, even if it
+  never submitted a result.
 
 A client superseded meanwhile, with the job leased to somebody else, gets `409`
 instead. Every refusal is reported; no result is dropped silently.
@@ -1029,7 +1023,7 @@ job itself (a terminal result).
 | `message_type` | string | yes | Must be `"failure"` |
 | `job_id` | string | yes | Job identifier from the [`POST /plans/claim`](#29-post-plansclaim) response, echoed verbatim. The descriptors are serialized from the claim's `spec.model` / `spec.runtime` (with any local HuggingFace token stripped) |
 | `failure_reason` | string | yes | Why the benchmark could not be run. Typically includes a timestamp and the runtime's own error output |
-| `failure_code` | string | no | The failure category. See the failure-code definitions below. Absent reads as `unspecified`; any other value answers `400`. Kept in the denial of a retriable failure and in the `failure_code` column of a terminal one's rows |
+| `failure_code` | string | no | The failure category, a `FailureCode` (below). Absent reads as `unspecified`; any other value answers `400`. Kept in the denial of a retriable failure and in the `failure_code` column of a terminal one's rows |
 | `retriable` | bool | yes | Whether **another** client may still attempt this job. `true`: the failure is specific to this client (e.g. out of disk, transient local fault): the server denies the job to this client and keeps it available to others. `false`: the failure is inherent to the benchmark/model/runtime and would recur anywhere: the server records it as the job's terminal result and tears the job down. See [queue.md](queue.md#consequences-of-failure) |
 | `benchmark_id` | string | yes | Benchmark that was being attempted |
 | `benchmark_type` | string or null | no | With `benchmark_params`, checked like the success variant's pair |
@@ -1042,30 +1036,9 @@ job itself (a terminal result).
 | `client_extras` | string (JSON) or null | no | See the success table above |
 | `runtime_stdout`, `runtime_stderr` | string or null | no | What the runtime printed before it failed; see the success table above. Kept for a retriable failure too, which records no result |
 
-Failure-code definitions:
-
-- `unspecified`: The client sent no code.
-- `out_of_memory`: The runtime's output shows an allocation failure, or the OS
-  killed the app. This code wins over `runtime_error` when both apply.
-- `attempt_timeout`: An attempt ran past `attempt_timeout_seconds`.
-- `runtime_error`: The runtime failed in one of these ways:
-  - Crashed, exited or aborted.
-  - Refused the model or an operation.
-  - Answered wrongly.
-  - Ran past a limit other than `attempt_timeout_seconds`.
-- `device_error`: The device or its host failed:
-  - It rebooted or was unreachable.
-  - Its readiness check could not read a sensor or had a sensor set up wrong.
-  - A host check (battery, GPU driver) refused the run.
-- `device_not_ready`: The readiness wait timed out: the device stayed too hot
-  or busy to measure. The pipette worker and pipette-ios-proxy send this with
-  `retriable: false`, so a cell that keeps every device too hot or busy fails
-  once instead of going round the fleet.
-- `harness_error`: The client failed in one of these ways:
-  - A vault fetch, an install or the spec failed.
-  - A model was missing.
-  - The submit failed.
-  - A download or wait timed out.
+Each value of `failure_code` is defined on `pipette_plan_types::FailureCode`,
+which the OpenAPI document serves as the `FailureCode` schema
+([§1.5](#15-the-openapi-document)).
 
 Example:
 
@@ -1087,14 +1060,16 @@ Example:
 A **non-retriable** failure (`retriable: false`) is the job's terminal result.
 The scorer records one result row per metric the job intended to measure, each
 with a null `value` and the failure fields set
-([storage.md](storage.md#failure-rows)), and no eval sample results.
+([warehouse.md](warehouse.md#failure-rows)), and no eval sample results.
 `GET /jobs/{job_id}` reports `status: "failed"` with the `failure_reason`
-verbatim, before and after scoring. On the database queue, one with
-`failure_code` `attempt_timeout` or `out_of_memory` also fails, before it is
-answered, each larger run of the job's family still queued
+verbatim, before and after scoring. An `attempt_timeout` or `out_of_memory`
+also ends the larger runs of the job's family, before it is answered
 ([queue.md](queue.md#client-reported-failure)).
 
-A **retriable** failure (`retriable: true`) is *not* a job result. The server
+The server records a session failure as final, even if the client sends
+`retriable: true`. It preserves the worker's failure reason and code.
+
+A **retriable** benchmark failure (`retriable: true`) is *not* a job result. The server
 denies the job to the reporting client and keeps it available to other eligible
 clients ([queue.md](queue.md#consequences-of-failure)). The denial keeps the
 `failure_reason`, and the runtime output is kept as for a recorded result. No
@@ -1115,7 +1090,7 @@ outcome in the plan's jobs and results
 The body of [§2.7.1.2](#2712-response-202-accepted), echoing the claim's
 `job_id`. Resubmission works as it does for a success body: the lease decides.
 A **non-retriable** failure completes the job, so a repeat submission meets the
-same `404` a repeat success does. A **retriable** failure returns the job to the
+same `404` a repeat success does. A **retriable** benchmark failure returns the job to the
 queue, so the caller no longer holds it, and a repeat submission is a `404` too.
 
 #### 2.7.3. Errors
@@ -1150,7 +1125,7 @@ queue, so the caller no longer holds it, and a repeat submission is a `404` too.
 | 403 | Approved client, `job_id` absent (an ad-hoc result), and it does not hold `submit_results`: `client lacks the submit_results permission` |
 | 403 | Success on a claimed job that names a vault resource the client may not fetch ([Vault](api/vault.md#who-may-do-what)): `the job names a vault resource this client may not fetch; only a failure may be reported` |
 | 404 | Benchmark not found: neither the public catalog nor the client's organization keeps the id, and the body is not a failure reporting the client's own claim on a job that runs it ([§2.7](#27-post-benchmarks)) |
-| 404 | `job_id` supplied but the client holds no active claim on it (the lease was recycled, the job completed or expired, or it was never claimed) |
+| 404 | Client holds no active claim for this `job_id`. The lease may have been recycled, the job may have completed or expired, or the client may never have claimed it. A session lease is inactive at expiry |
 | 404 | `job_id` supplied while the client's profile re-evaluation is pending (`reindex_pending`). A profile change ([§2.4](#24-patch-clientsme)) relinquishes the client's leases, voiding the claim; the result is forfeited and the claim is never renewed |
 | 409 | `job_id` supplied but the job is leased to a **different** client: the caller was superseded |
 
@@ -1292,7 +1267,7 @@ ignores unknown top-level fields.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `cached` | object | no | The artifacts the device holds. Without `cached`, the server assumes that the device holds the model and runtime from its last grant. A failure report clears this assumption. A lost lease also clears it unless the device reclaims the job. Over jobs with the same deadline, the server prefers a job with fewer smaller runs of its family in the queue ([queue.md](queue.md#claiming-a-job)), then a job whose model the fewest other devices run, then a job that needs both a held model and a held runtime, then a held model, then a held runtime |
+| `cached` | object | no | The artifacts the device holds. Without `cached`, the server assumes that the device holds the model and runtime from its last grant. A failure report clears this assumption. A lost lease also clears it unless the device reclaims the job. Among jobs with the same deadline, what the device holds ranks a job sooner ([queue.md](queue.md#claiming-a-job) gives the full order) |
 | `cached.models` | array of objects | no | Model descriptors, at most 256. Send each one exactly as `spec.model` of an earlier claim carried it |
 | `cached.runtimes` | array of objects | no | Runtime descriptors, at most 256. Send each one exactly as `spec.runtime` of an earlier claim carried it |
 
@@ -1301,8 +1276,7 @@ no effect. A descriptor that differs in any value matches nothing. Do not add a
 locally injected token (such as a Hugging Face `auth_token`) to a descriptor:
 it then matches nothing, and the request carries a secret. `cached` refuses
 unknown fields. A list with more than 256 entries, or an entry that is not an
-object, is a `400`. An empty `cached` means that the device holds nothing. Only
-the database queue uses `cached`.
+object, is a `400`. An empty `cached` means that the device holds nothing.
 
 #### 2.9.2. Response `200 OK`
 
@@ -1346,16 +1320,6 @@ spec names. The flag groups **reject unrecognized keys**, and so do some runtime
 variants: `uv_openvino`, `uv_onnx_genai`, `ovms` and `trt_edgellm`, and the
 nested `source` object on every uv-provisioned variant. `spec` and `model`
 tolerate them.
-
-`trt_edgellm` is a TensorRT Edge-LLM server archive for one SoC and CUDA major
-(`flavor`, e.g. `jetson-orin-cuda-13`), from a `remote_archive`,
-`vault_remote_archive`, `relative_dir` or `absolute_dir` source. It runs a
-`gguf_vision` model on the `vl_throughput` and `vl_max_memory` benchmarks only,
-and its jobs require `accel:gpu` and `cpu_vendor:nvidia`, which a Jetson
-reports. Its `runtime_flags` take `precision` (`fp16`, `bf16` or `w8a16`, the
-language model's engine precision), `envs` and `raw`; `raw` may not carry
-`--model`, `-m`, `--mmproj`, `--host`, `--port`, `--cache-dir`,
-`--build-only` or `--precision`.
 
 Example:
 
@@ -1410,13 +1374,16 @@ benchmark that disagrees with the envelope, or pairing an incompatible model and
 runtime) is **mis-authored, not transient**: it would fail identically anywhere
 ([client-integration.md §6](client-integration.md#6-retriable-vs-non-retriable-failures)).
 
-A claim from a client that already holds exactly one live lease returns that
-same job, so a claim whose response was lost is recovered by claiming again.
-`time_window` is then the lease's remaining life, and the lease is not renewed
-(see [queue.md](queue.md#claiming-a-job)). The server
-counts that lease as lost to the job, once per lease, and withholds a job whose
-lost leases reach `plan_lost_lease_limit` (see
-[queue.md](queue.md#heartbeat-timeout-dead-device)).
+A client can recover a lost benchmark claim response while it still holds
+the lease and the job's loss limit allows a retry. The server returns the same
+job and sets `time_window` to the remaining lease time. The expiry stays the same.
+The server counts one loss per live lease and withholds the job when it
+reaches its [loss limit](queue.md#heartbeat-timeout-dead-device). For a
+session, the first retry consumes the one allowed loss and returns `204`.
+
+The server ranks session jobs ahead of other jobs. It grants a new session
+lease only if the client holds both `perform_work` and `host_sessions` at the
+grant ([queue.md](queue.md#claiming-a-job)).
 
 #### 2.9.3. Response `204 No Content`
 
@@ -1432,8 +1399,8 @@ Returned when no job is currently available for this client. Possible reasons:
   (see [queue.md](queue.md#expiration)).
 - Every eligible job, or the job the client already holds, names a vault
   resource the client may not fetch ([Vault](api/vault.md#who-may-do-what)).
-  Such a job, granted or already held, goes back to the queue for a device
-  that may, and is denied to this client.
+  The server denies the job to this client and releases the lease. Releasing
+  a delivered session ends it.
 - The client already holds a lease on a job that has lost
   `plan_lost_lease_limit` leases. The lease lapses and `queue-maintenance`
   retires the job.
@@ -1470,20 +1437,27 @@ Two responses say the lease is no longer the caller's:
 - **`409 Conflict`**: the job is leased to a different client, which
   superseded this one. A result it submits anyway is refused with `409` by
   the claim-binding check on [`POST /benchmarks`](#273-errors), and never
-  displaces the result of the client that holds the lease.
+  displaces the result of the client that holds the lease. The server also
+  returns `409` for a session job past its hard limit: more than the job's
+  `spec.max_duration` passed since the lease started. The lease is not
+  renewed, and the client can still submit the result of the session until
+  the lease lapses ([queue.md](queue.md#heartbeat-recycle-and-reclaim)).
 
 What a client does about each is
 [client-integration.md §5](client-integration.md#5-error-handling-and-retries).
 
+A session device reports that its session accepts a login through
+[`PUT /plans/{job_id}/ready`](#221-put-plansjob_idready).
+
 The server returns `403` if the client cannot fetch a job's vault resource
-([Vault](api/vault.md#who-may-do-what)). It denies that job to the client and
-recycles its lease.
+([Vault](api/vault.md#who-may-do-what)). It denies that job to the client
+and releases the lease.
 
 A heartbeat never fails because the job has passed its `expires_at`. The
 deadline governs when a job may be *assigned*, not how long a client that
 already holds it may run, so a benchmark in progress is allowed to finish
-([queue.md](queue.md#expiration)). Nor is a lease's total life capped: one
-lease may be renewed indefinitely. An operator stops a device that stalls a
+([queue.md](queue.md#expiration)). The server can renew a benchmark lease
+indefinitely. A session lease has a hard limit. An operator stops a device that stalls a
 job by revoking its `perform_work` or unapproving it, which refuses its
 heartbeats, so the lease lapses.
 
@@ -1509,10 +1483,11 @@ Empty body.
 | 401 | Missing or invalid auth headers |
 | 403 | Client is pending (not approved) |
 | 403 | Client does not hold `perform_work`: `client lacks the perform_work permission` |
-| 403 | The job names a vault resource the client may not fetch; the lease goes back to the queue, denied to the client: `the job names a vault resource this client may not fetch` |
-| 404 | No active lease found for this `job_id`: the lease was reaped |
+| 403 | The job names a vault resource the client may not fetch. The server denies the job to this client and releases the lease, ending a delivered session |
+| 404 | No active lease found for this `job_id`. A session lease is inactive at expiry, even before maintenance removes it |
 | 404 | Client's profile re-evaluation is pending. Its leases were relinquished by the profile change ([§2.4](#24-patch-clientsme)); the lease is never renewed |
 | 409 | Lease belongs to a different client |
+| 409 | The session passed its hard limit. The server keeps the current lease expiry |
 
 ### 2.11. `POST /plans/{job_id}/reclaim`
 
@@ -1520,9 +1495,9 @@ Re-acquire the lease on a job the client was previously running, for recovery
 after its heartbeats could not be sent while it ran the benchmark and the lease
 was reaped meanwhile.
 
-If the calling client still holds a lease on the job (expired, but not yet
-recycled by `queue-maintenance`), the server renews it and returns `200`.
-Otherwise it re-acquires the job from the queue under the same eligibility and
+For a benchmark job, the server renews the caller's lease and returns `200`
+even if the lease expired and `queue-maintenance` has yet to clear it.
+Otherwise it re-acquires the benchmark job under the same eligibility and
 denial checks as [`POST /plans/claim`](#29-post-plansclaim). Requires an
 approved client holding `perform_work` (403 if pending, 403 if the permission
 is missing). Before a re-acquire, the
@@ -1530,7 +1505,11 @@ server settles the client's lapsed leases on other jobs, as a claim does. A
 client that holds a live lease on another job cannot re-acquire one, and gets
 `404` ([queue.md](queue.md#claiming-a-job)). A job that names a vault
 resource the client may not fetch is neither renewed nor re-acquired, and
-answers `403`; a re-acquired one goes back to the queue.
+answers `403`; a re-acquired one goes back to the queue. The server returns
+`409` on reclaim if the session lease is live and has passed its hard limit
+([§2.10](#210-put-plansjob_idheartbeat)). Reclaim only renews an existing
+session lease while it is live. After expiry, reclaim returns `404` even before
+maintenance removes the lease.
 
 While the client's profile re-evaluation is pending (`reindex_pending`, see
 [§2.4](#24-patch-clientsme)) the whole endpoint returns `404` without renewing
@@ -1565,12 +1544,13 @@ the client already has the job JSON from the original claim.
 | 400 | `job_id` in the path contains characters outside `[A-Za-z0-9-]` |
 | 401 | Missing or invalid auth headers |
 | 403 | Client is pending (not approved) |
-| 403 | The job names a vault resource the client may not fetch; nothing is renewed and the lease, held or re-acquired, goes back to the queue: `the job names a vault resource this client may not fetch` |
+| 403 | The job names a vault resource the client may not fetch. The server denies the job to this client and releases the lease, ending a delivered session |
 | 403 | Client does not hold `perform_work`: `client lacks the perform_work permission` |
-| 404 | Job cannot be re-acquired and is not leased to anyone. It is past its `expires_at`, was completed, or was re-acquired and finished by another client |
+| 404 | The session lease has expired or the job has no reclaimable lease |
 | 404 | The client holds a live lease on another job; the job stays in the queue |
 | 404 | Client's profile re-evaluation is pending (`reindex_pending`). Its leases were relinquished by the profile change ([§2.4](#24-patch-clientsme)); prior work is forfeited |
 | 409 | Job is currently leased to a different client |
+| 409 | The session passed its hard limit. The server keeps the current lease expiry |
 
 ### 2.12. `POST /api/v1/plans`
 
@@ -1645,7 +1625,7 @@ Processed job:
 ```
 
 `failed` is terminal for the *job*: no client runs it again. The scorer still
-records its failure rows ([storage.md](storage.md#failure-rows)), which this
+records its failure rows ([warehouse.md](warehouse.md#failure-rows)), which this
 response does not surface: a failed job has no `scored_at`,
 `score_runtime_version` or `metrics`. `status` is `"failed"` before and after
 scoring: it comes from the body's `message_type`.
@@ -1709,7 +1689,7 @@ cover the whole dataset; a partial one is never scored, and stays a `404` here.
 ### 2.15. `GET /datasets/{benchmark_id}`
 
 Download a benchmark's corpus as a tar: a `vl_spec_decode`'s
-`vl-spec-decode-corpus/1` ([benchmarks.md §2.8.1](benchmarks.md#281-the-dataset-object)),
+`vl-spec-decode-corpus/1` ([dataset-delivery.md](dataset-delivery.md#the-corpus-tar)),
 a `vlm_eval`'s `vlm-eval-corpus/1`
 ([§2.9](benchmarks.md#the-samples-a-device-runs-the-corpus)) or an `asr_eval`'s
 `asr-eval-corpus/1`
@@ -1722,7 +1702,7 @@ upstream probe, at most `dataset_probe_max_age_secs` old (default 180), found
 the upstream publishing the pinned content**. The request never contacts the
 upstream: the `dataset-cache probe` task records a verdict on the cached
 artifact every minute and this route reads it
-([design](design/vl-spec-decode-dataset-delivery.md)).
+([why](dataset-delivery.md)).
 
 #### 2.15.1. Response `200 OK`
 
@@ -1765,9 +1745,8 @@ The catalog of [§2.5](#25-get-benchmarks) and
 ([§2.7.1.1](#2711-request-body)). A client copies the two keys into its
 `POST /benchmarks` body as they are.
 
-Both routes serve the entries the v1 routes serve, by the same rule: open to
-anyone, optionally signed, with a private entry served only to its
-organization's principals. The listing takes the same `type` query parameter
+Both routes apply the [v1 catalog access rules](#25-get-benchmarks).
+The listing takes the same `type` query parameter
 and is sorted by `benchmark_id`. Neither route calls an upstream, so an eval
 entry carries no `samples`.
 
@@ -1930,3 +1909,64 @@ approved device. The device needs no permission to read a logo.
 | 400 | The digest is not 64 lowercase hexadecimal characters |
 | 401 | Missing or invalid authentication headers |
 | 404 | No logo that the device can read has the digest |
+
+### 2.21. `PUT /plans/{job_id}/ready`
+
+The device sends this report when the session accepts Secure Shell (SSH)
+logins. The report tells the [session user](api/sessions.md) how to log in.
+The device reports readiness immediately, without waiting for its next heartbeat.
+
+The device needs approved status and `perform_work`. It must hold the live,
+delivered lease of the session job. The server keeps the report with that
+lease and discards it when the lease ends. A second report replaces the
+first, so the device can send the report again after a failure.
+
+The server accepts only Ed25519 host keys. It keeps the host key as
+`ssh-ed25519 <base64>` and discards any comment.
+[`GET /api/v1/sessions/{plan_id}`](api/sessions/get_session.md) gives the
+report to the session user.
+
+#### 2.21.1. Path parameters
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `job_id` | string | The job identifier of the session |
+
+#### 2.21.2. Request body
+
+`SessionReadyReport`:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `address` | string | The host name or IP address of the session host |
+| `port` | integer | The SSH port of the session, 1 to 65535 |
+| `login` | string | The login name: 1 to 32 characters. The first character is a lowercase letter or `_`. The other characters are lowercase letters, digits, `_`, or `-` |
+| `host_key` | string | The Ed25519 host key as one OpenSSH public key line, `ssh-ed25519 <base64> [comment]` |
+
+The server rejects unknown fields.
+
+```json
+{
+  "address": "lab-1.tail1234.ts.net",
+  "port": 42022,
+  "login": "session",
+  "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIN/FMml96KDuI1caEtzsD5DZFUh8YIpNjnxAmJPuqnic"
+}
+```
+
+#### 2.21.3. Response `200 OK`
+
+Empty body.
+
+#### 2.21.4. Errors
+
+| Status | Condition |
+|--------|-----------|
+| 400 | `job_id` in the path contains characters outside `[A-Za-z0-9-]` |
+| 400 | The body has invalid JSON or an unknown field, or a field is not valid |
+| 401 | Missing or invalid authentication headers |
+| 403 | The client is pending (not approved), or it does not hold `perform_work` |
+| 404 | The client holds no live, delivered lease on this job |
+| 409 | The job is leased to a different client |
+| 409 | The job is not a session |
+| 409 | The session passed its hard limit |

@@ -19,14 +19,6 @@ command rewrites them.
 The results file remains available if a plan-source read fails. Missing counts
 that depend on the requested model remain empty.
 
-## Rows
-
-A row is `{model_key, total_millions, active_millions, note, updated_at, updated_by}`;
-`updated_by` is `null` on a seeded or imported row, and `note` on a row without
-one. An omitted `active_millions` is the total. `note` says where the counts
-come from: it is trimmed, and an omitted or blank one leaves the row without a
-note.
-
 ## Who writes which row
 
 Reading the rows takes `read_any_plans`; each write takes `manage_orgs` and a

@@ -3877,7 +3877,10 @@ async fn an_org_member_removal_answers(
             | pipette_plan_types::AuditAction::CatalogMerge { .. }
             | pipette_plan_types::AuditAction::CatalogMoveToGlobal { .. }
             | pipette_plan_types::AuditAction::FirstClerkSignIn { .. }
-            | pipette_plan_types::AuditAction::GroupPolicy { .. } => None,
+            | pipette_plan_types::AuditAction::GroupPolicy { .. }
+            | pipette_plan_types::AuditAction::SessionRequested { .. }
+            | pipette_plan_types::AuditAction::SessionStarted { .. }
+            | pipette_plan_types::AuditAction::SessionEnded { .. } => None,
         })
         .collect();
     if status != StatusCode::OK {
@@ -4036,7 +4039,10 @@ async fn org_renames_and_relabels_are_gated_unshadow_and_are_audited() -> anyhow
             | pipette_plan_types::AuditAction::CatalogSetFamilyLogo { .. }
             | pipette_plan_types::AuditAction::CatalogMoveToGlobal { .. }
             | pipette_plan_types::AuditAction::FirstClerkSignIn { .. }
-            | pipette_plan_types::AuditAction::GroupPolicy { .. } => None,
+            | pipette_plan_types::AuditAction::GroupPolicy { .. }
+            | pipette_plan_types::AuditAction::SessionRequested { .. }
+            | pipette_plan_types::AuditAction::SessionStarted { .. }
+            | pipette_plan_types::AuditAction::SessionEnded { .. } => None,
         })
         .collect();
     assert_eq!(renames.len(), 1, "{renames:?}");

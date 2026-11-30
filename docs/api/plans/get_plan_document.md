@@ -25,6 +25,5 @@ failed.
 | Status | When |
 |--------|------|
 | 200 | The plan document, as `application/toml; charset=utf-8` |
-| 401 | Missing or invalid auth headers, or an `X-Client-Id` that is not a `user_…` |
 | 403 | Caller holds neither `read_plans` nor `read_any_plans`; or it holds neither `read_clients` nor `read_any_clients`, the caller's scope admits the plan, and the plan has a document |
 | 404 | No such plan, or a plan the caller's scope does not admit: the message is `plan not found`. A plan filed as JSON job bodies has no document: the message is `plan has no source document`. The manifest names a document the store no longer holds (an older build's retention deleted it, or its ingest outran `plan_creating_max_age_secs`): the message is `plan source was collected` |

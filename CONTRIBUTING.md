@@ -161,7 +161,37 @@ The [README](README.md#documentation) is the map of the documents under
 document describes, update that document in the same PR, and link to a fact's
 home rather than restating it. Code owns implementation: a config key is
 documented on its field in `crates/pipette-core/src/config.rs`, a CLI flag in
-its clap doc comment, and an `/api/v1` body field in its OpenAPI doc comment.
+its clap doc comment, an `/api/v1` body field in its OpenAPI doc comment, and a
+table in its migration.
+
+- Each part of the system has one document: what it does now, with the reason
+  for each choice next to it. A rejected option belongs there when someone
+  would otherwise propose it again. Prefer a diagram where it can replace
+  prose.
+- A design note in `docs/design/` is for work not yet built. The PR that
+  finishes the work moves the note's current facts and reasons into the part's
+  document and deletes the note.
+- History stays in git and the ticket: data migrations, cutover runbooks,
+  delivery stages, the numbers of a cutover day.
+- A document names a config key, flag, field or table and links to it; it does
+  not copy it.
+- A measured number carries its date and conditions, or it goes in the PR.
+
+Each document is one of four kinds:
+
+- **A part document** (`queue.md`, `vault.md`, `descriptor-catalog.md`,
+  `dataset-delivery.md`, `warehouse.md`) says what a part does and why. It
+  opens with where the related facts live: routes, tables, config, commands.
+- **A reference document** (`httpapi.md` for the device protocol, `cli.md`,
+  `storage.md` for the layout, and `docs/api/`, which compiles into the OpenAPI
+  document) states the contract and links to the reasons; it holds none.
+- **A methodology document** (`docs/methodology/`) says how to read results.
+- **A design note** (`docs/design/`) is work not yet built.
+
+Keep a document under about 1,000 lines and a section under about 120 between
+headings: an agent or a reader jumps by heading. Link a section by its heading
+anchor; a `§N.N` reference must name a numbered heading
+([ci/README.md](ci/README.md), `md-section-refs`).
 
 ## 5. Commit and PR conventions
 

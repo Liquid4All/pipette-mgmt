@@ -981,8 +981,12 @@ async fn plan_jobs(
         async {
             let started = Instant::now();
             let campaign = PlanCampaign::read(state, user, &read.rights, &manifest).await?;
+            let session = campaign
+                .as_ref()
+                .and_then(|context| context.campaign.as_ref())
+                .is_some_and(Campaign::is_session);
             let result = Ok::<_, AppError>((
-                cancel_grant(user, &manifest, campaign.as_ref()),
+                (!session).then(|| cancel_grant(user, &manifest, campaign.as_ref())),
                 note_editable(user, &read.rights, &manifest, campaign.as_ref()),
             ));
             if let Some(timing) = timing {
@@ -1066,8 +1070,8 @@ async fn plan_jobs(
     };
     Ok(Named {
         body: PlanJobs {
-            may_cancel: Some(read.rights.holds(cancel)),
-            cancel_permission: Some(cancel),
+            may_cancel: Some(cancel.is_some_and(|grant| read.rights.holds(grant))),
+            cancel_permission: cancel,
             may_edit_note: Some(may_edit_note),
             document_state: Some(document),
             descriptor_names,
@@ -2698,10 +2702,21 @@ pub(crate) async fn cancel(
     let campaign = PlanCampaign::read(state, user, rights, &manifest).await?;
     rights.require(cancel_grant(user, &manifest, campaign.as_ref()))?;
     if let Some(campaign) = campaign.as_ref().and_then(|read| read.campaign.as_ref()) {
+        // A session stops through `POST /api/v1/sessions/{plan_id}/cancel`.
+        pipette_pipeline::campaign_admin::require_not_session(campaign)?;
         pipette_pipeline::campaign_admin::require_cancellable(campaign, plan_id)?;
     }
+    record_cancel(state, user_id, &manifest).await
+}
 
-    let outcome = request_cancel(state.plan_store.as_ref(), &manifest)
+/// Check the caller's cancellation permission before calling this function.
+pub(crate) async fn record_cancel(
+    state: &AppState,
+    user_id: &UserId,
+    manifest: &PlanManifest,
+) -> Result<(StatusCode, PlanCancelRequested), AppError> {
+    let plan_id = &manifest.plan_id;
+    let outcome = request_cancel(state.plan_store.as_ref(), manifest)
         .await
         .map_err(|e| AppError::internal(e.context("failed to request the cancellation")))?;
 

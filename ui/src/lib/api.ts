@@ -12,6 +12,7 @@ import type {
   ChangeDescriptorEntryStateRequest, ChangedModelParams, ChangedOrgView, ClientDetail, ClientListRowPage, ClientPreauthKeyMinted, ClientPreauthKeyViewPage, CreateDescriptorEntryRequest, CreateModelParamsRequest, CreateOrgRequest, CreateUserRequest,
   DescriptorCatalogShortList, DescriptorDigestNames, DescriptorEntryListRow, DescriptorEntryListRowPage, DescriptorEntryLookup, JobPlans, MintClientPreauthRequest, MintUserPreauthRequest,
   ModelParams, ModelParamsPage,
+  OpenSessionRequest, SessionFiled, SessionHistoryRowPage, SessionView,
   NamedAuditEventPage, NamedCampaignOverview, NamedCampaignView, NamedCampaignViewPage, NamedPlanJobs, NamedPlanView, NamedPlanViewPage, NamedVaultResourceDetail, NamedVaultResourceDetailPage, OrgBenchmarks,
   OrgOverview, OrgView, OrgViewPage, OwnUserView, OwnerMatches, OwnerType, PlanCancelRequested, PlanJob,
   PlanValidation, PlanVariants, RecalculateJobsRequest, RegisterClerkUserKeyRequest, RegisterUserKeyRequest, RelabelDescriptorMemberRequest, RenameDescriptorEntryRequest, SetDescriptorEntryFamilyRequest, SetDescriptorFamilyLogoRequest, DescriptorFamilyLogo, DescriptorFamilyLogoView, RerunJobsRequest, RevertCampaignRequest, RevisionDryRun, SetCampaignOwnerRequest, CreatePlanTagRequest, PlanTag,
@@ -505,6 +506,24 @@ export const planVariantList = async (signer: Signer, plan_id: string) =>
 /** Asks for the plan's cancel; the answer says what the request did, and the plan is read again. */
 export const cancelPlan = (signer: Signer, plan_id: string) =>
   signed<PlanCancelRequested>(signer, "POST", planPath(plan_id, "/cancel"));
+
+const sessionPath = (plan_id: string, rest = "") => `/api/v1/sessions/${encodeURIComponent(plan_id)}${rest}`;
+
+/** Files a session on one device; the answer names the plan that holds it. */
+export const openSession = (signer: Signer, body: OpenSessionRequest) =>
+  signed<SessionFiled>(signer, "POST", "/api/v1/sessions", body);
+
+/** One page of fleet sessions, newest request first. */
+export const sessionHistory = (signer: Signer, query: string) =>
+  signed<SessionHistoryRowPage>(signer, "GET", query ? `/api/v1/sessions?${query}` : "/api/v1/sessions");
+
+/** One session: its state and, once it is ready, how to log in. */
+export const sessionView = (signer: Signer, plan_id: string) =>
+  signed<SessionView>(signer, "GET", sessionPath(plan_id));
+
+/** Asks for the session's stop, which the next queue pass carries out. */
+export const cancelSession = (signer: Signer, plan_id: string) =>
+  signed<PlanCancelRequested>(signer, "POST", sessionPath(plan_id, "/cancel"));
 
 export const updatePlan = (signer: Signer, plan_id: string, body: UpdatePlanRequest) =>
   signed<unknown>(signer, "PATCH", planPath(plan_id), body);

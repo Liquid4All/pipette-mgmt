@@ -374,7 +374,7 @@ version = "b9305"
 flavor = "macos-arm64""#,
         )?;
         assert_eq!(keys(&ovms)?, keys(&llama)?);
-        // The descriptor `docs/storage.md` shows.
+        // The descriptor `docs/warehouse.md` shows.
         assert_eq!(
             serde_json::to_value(&ovms)?,
             serde_json::from_str::<serde_json::Value>(

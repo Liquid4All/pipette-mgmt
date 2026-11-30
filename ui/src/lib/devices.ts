@@ -5,7 +5,7 @@
 import { SERVER, orgTrail, type Crumb } from "./crumbs";
 import type { DeviceBranch } from "./fleet";
 import { handle } from "./format";
-import type { OrgRef } from "./orgs";
+import { ownOrg, type OrgRef } from "./orgs";
 import { mintBody } from "./preauth";
 import { reaches } from "./rights";
 import { campaignLink, pathOf } from "./routes";
@@ -14,15 +14,26 @@ import type {
   MintClientPreauthRequest, OwnUserView,
 } from "./api-types";
 
+/** Resolve the signed-in member's organization aliases for the Devices page. */
+export function orgDeviceReference(reference: string, reader: OwnUserView | null): string {
+  if (!reader?.may.read_fleet || reader.may.read_roster !== "none") return reference;
+  const org = ownOrg(reader);
+  if (!org || reference === org.org_id) return reference;
+
+  const trimmed = reference.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+  const slug = trimmed.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+  return trimmed === org.org_id || slug === org.slug ? handle(org) : reference;
+}
+
 /**
- * The branch a device's page sits under, as the classic `device_branch` decided it:
- * the server's for a device nobody owns, an organization's the tree draws for a
- * reader of its roster, else the fleet.
+ * Use the server branch for unclaimed devices and the organization branch when
+ * the reader can list its inventory. Use the fleet for other devices.
  * `owning` is the organization that owns the device, when the tree holds it.
  */
 export function deviceBranch(record: ClientDetail, account: OwnUserView, owning: OrgRef | null): DeviceBranch {
   if (!record.owner) return { kind: "server" };
-  if (owning && owning.org_id === record.owner.org_id && reaches(account, account.may.read_roster, owning.org_id)) {
+  if (owning && owning.org_id === record.owner.org_id && account.may.read_fleet &&
+      (account.org_id === owning.org_id || account.may.read_roster === "every")) {
     return { kind: "org", ...owning, count: null };
   }
   return { kind: "all" };
@@ -56,9 +67,9 @@ export function listingName(branch: DeviceBranch): string {
 }
 
 /** The trail of a device's page: its branch's section, then its listing. */
-export function deviceTrail(branch: DeviceBranch): readonly Crumb[] {
+export function deviceTrail(branch: DeviceBranch, readsRoster: boolean): readonly Crumb[] {
   const section = branch.kind === "server" ? SERVER
-    : branch.kind === "org" ? orgTrail(branch) : [];
+    : branch.kind === "org" ? orgTrail(branch, readsRoster) : [];
   return [...section, { label: listingName(branch), href: listingPath(branch) }];
 }
 
@@ -109,6 +120,7 @@ export function backlogDisagrees(record: ClientDetail): boolean {
 export const PERMISSION_NOTES: Record<ClientPermission, string> = {
   submit_results: "submits a result it ran on its own",
   perform_work: "claims queued jobs, whichever organization filed them, and fetches what its owner owns",
+  host_sessions: "accepts session jobs: an account logs in to it",
 };
 
 export const CLIENT_PERMISSIONS = Object.keys(PERMISSION_NOTES) as ClientPermission[];

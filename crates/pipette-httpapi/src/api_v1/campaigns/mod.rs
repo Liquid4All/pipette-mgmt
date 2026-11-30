@@ -116,6 +116,7 @@ async fn for_plan_write(
     let authority = CampaignAuthority::resolve(state, caller).await?;
     let campaign = require(state, campaign_id).await?;
     authority.require_run(&campaign)?;
+    campaign_admin::require_not_session(&campaign)?;
     Ok((authority, campaign))
 }
 
@@ -129,6 +130,7 @@ async fn for_record_write(
     let authority = CampaignAuthority::resolve(state, caller).await?;
     let campaign = require(state, campaign_id).await?;
     authority.require(&campaign)?;
+    campaign_admin::require_not_session(&campaign)?;
     Ok((authority, campaign))
 }
 
@@ -206,7 +208,7 @@ async fn require_owner_holds_private_run(
 /// client that disconnects cannot cancel the handler between them and strand
 /// a live plan the campaign never took up. The audit event takes the writes'
 /// own outcome, which stands even when nobody hears the answer.
-async fn run_to_completion<T: Send + 'static>(
+pub(crate) async fn run_to_completion<T: Send + 'static>(
     audit: &Audit,
     writes: impl Future<Output = Result<T, AppError>> + Send + 'static,
 ) -> Result<T, AppError> {
@@ -739,9 +741,8 @@ pub async fn revise_document(
             return Ok((StatusCode::OK, RevisionAnswer::DryRun(report.into())));
         }
         let campaign = reviser.campaign().clone();
-        let Some(revised) = reviser
-            .file_document(&state, text, query.note, offer, progress)
-            .await?
+        let Some(revised) =
+            Box::pin(reviser.file_document(&state, text, query.note, offer, progress)).await?
         else {
             audit.unchanged();
             return Ok((StatusCode::OK, unchanged(&campaign)));
@@ -950,7 +951,7 @@ pub async fn revert_campaign(
         return Ok((StatusCode::OK, Json(RevisionAnswer::DryRun(report.into()))).into_response());
     }
     let campaign = reviser.campaign().clone();
-    let Some(revised) = reviser.revert(&state, &body.plan_id, body.note).await? else {
+    let Some(revised) = Box::pin(reviser.revert(&state, &body.plan_id, body.note)).await? else {
         audit.unchanged();
         return Ok((StatusCode::OK, Json(unchanged(&campaign))).into_response());
     };
@@ -1009,8 +1010,9 @@ impl CampaignReviser {
         })
     }
 
-    /// The head's manifest when [`Self::authorize`] would admit the caller. Tests
-    /// the grants rather than requiring them, so a page logs no refusal.
+    /// Return the head's manifest when [`Self::authorize`] would admit the caller.
+    /// This method checks grants without a refusal log.
+    /// It returns `None` for a session campaign.
     pub async fn revisable_head(
         state: &AppState,
         caller: Caller<'_>,
@@ -1019,7 +1021,7 @@ impl CampaignReviser {
         let Some(head) = &campaign.current_plan_id else {
             return Ok(None);
         };
-        if !campaign.state.is_active() {
+        if !campaign.state.is_active() || campaign.is_session() {
             return Ok(None);
         }
         let rights = caller.rights;

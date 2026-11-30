@@ -106,7 +106,8 @@ pub struct UserKey {
     pub key_details: NonEmptyTrimmedString,
     #[cfg_attr(feature = "schemars", schemars(with = "String", extend("format" = "date-time")))]
     pub added_at: Timestamp,
-    /// When the key stops signing, for a key made to sign in one browser.
+    /// When the key stops signing, for a key made to sign in one browser. A
+    /// key past it stays listed until it is revoked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schemars", schemars(with = "Option<String>", extend("format" = "date-time")))]
     pub expires_at: Option<Timestamp>,

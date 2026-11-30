@@ -27,6 +27,35 @@ pub fn new_event(actor: AuditActor, action: AuditAction, outcome: AuditOutcome) 
     }
 }
 
+/// The operator of this process and the host name. The operator is the `sudo`
+/// caller, else the account that runs the process. The host name is
+/// `$HOSTNAME` if set, else the node name from the kernel.
+pub fn host_actor() -> AuditActor {
+    let os_user = ["SUDO_USER", "USER", "LOGNAME"]
+        .iter()
+        .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()));
+    let hostname = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            rustix::system::uname()
+                .nodename()
+                .to_str()
+                .ok()
+                .map(str::to_owned)
+        });
+    let known = |value: Option<String>| {
+        value
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "unknown".to_owned())
+    };
+    AuditActor::Host {
+        os_user: known(os_user),
+        hostname: known(hostname),
+    }
+}
+
 pub fn outcome_of_status(status: u16) -> AuditOutcome {
     match status {
         200..=399 => AuditOutcome::Succeeded,

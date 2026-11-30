@@ -35,4 +35,3 @@ succeeded. The catalog page warns when it is more than 36 hours old.
 |--------|------|
 | 200 | Recent runs and the last successful import time; `items` may be empty |
 | 400 | `limit` is zero or exceeds the server maximum |
-| 403 | The caller lacks `read_clients` |

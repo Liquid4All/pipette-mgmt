@@ -1,6 +1,6 @@
 //! A device's results: `POST /benchmarks` and `POST /benchmarks/batch`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::Json;
 use axum::extract::{FromRequestParts, State};
@@ -22,7 +22,7 @@ use pipette_plan_types::{
     AuditTarget, BatchItem, BatchSubmitted, BenchmarkDefinition, BenchmarkId, BenchmarkParams,
     ClientId, ExpiresAt, FailureCode, JobAccepted, JobId, OrgId, SubmissionInput,
 };
-use pipette_store::{RecycleResult, RenewLeaseResult, SubmissionStore, TodoStore};
+use pipette_store::{LeaseRenewal, RecycleResult, RenewLeaseResult, SubmissionStore, TodoStore};
 
 use crate::audit::Audit;
 use crate::auth::AuthenticatedClient;
@@ -338,7 +338,7 @@ pub async fn submit_benchmark(
     // `incoming/` is not partitioned by client, so an unbound `job_id` could
     // clobber another client's record. Held and ad-hoc ids have no shared key.
     let requested_flags = if !held && client_supplied_job_id {
-        Some(bind_claim(&state, &submission, &job_id, &client.client_id).await?)
+        Some(bind_claim(&state, &mut submission, &job_id, &client.client_id).await?)
     } else {
         None
     };
@@ -525,7 +525,7 @@ async fn leased_body_at_current_key(
 /// success renews nothing. Returns the flags the job asks for.
 async fn bind_claim(
     state: &AppState,
-    submission: &Submission,
+    submission: &mut Submission,
     job_id: &JobId,
     client_id: &ClientId,
 ) -> Result<RequestedFlags, AppError> {
@@ -547,7 +547,7 @@ async fn bind_claim(
     if success && let Some(body) = &body {
         require_fetchable_vault(state, body, client_id).await?;
     }
-    verify_claim(
+    let session = verify_claim(
         todo,
         job_id,
         client_id,
@@ -559,6 +559,9 @@ async fn bind_claim(
         return Err(AppError::NotFound(
             "no active claim; reclaim before submitting".into(),
         ));
+    }
+    if session && let Submission::Failure(failure) = submission {
+        failure.wire.retriable = false;
     }
     Ok(requested_flags_from_body(body.as_ref()))
 }
@@ -592,7 +595,7 @@ async fn verify_claim(
     job_id: &JobId,
     client_id: &ClientId,
     new_expiry: Timestamp,
-) -> Result<ExpiresAt, AppError> {
+) -> Result<bool, AppError> {
     if todo.has_pending_reindex(client_id).await.map_err(|e| {
         AppError::Internal(format!(
             "claim verification failed to read the pending-reindex flag: {e:#}"
@@ -607,14 +610,18 @@ async fn verify_claim(
         ));
     }
     match todo
-        .renew_lease(job_id, client_id, new_expiry)
+        .renew_lease(job_id, client_id, new_expiry, LeaseRenewal::Submission)
         .await
         .map_err(|e| {
             AppError::Internal(format!(
                 "claim verification failed to renew the lease: {e:#}"
             ))
         })? {
-        RenewLeaseResult::Renewed(expires_at) => Ok(expires_at),
+        RenewLeaseResult::Renewed(_) => Ok(false),
+        RenewLeaseResult::RenewedSession(_) => Ok(true),
+        RenewLeaseResult::PastSessionLimit => Err(AppError::Internal(
+            "claim verification applied the session hard limit to a submission".into(),
+        )),
         RenewLeaseResult::WrongClient => {
             tracing::warn!(
                 reason = "leased_elsewhere",
@@ -785,9 +792,11 @@ pub(crate) async fn relinquish_client_leases(
     }
 
     const RELINQUISH_PASSES: usize = 2;
+    let mut retiring_sessions = HashSet::new();
     // The last pass only verifies.
     for pass in 0..=RELINQUISH_PASSES {
-        let leases = client_leases(todo, client_id).await?;
+        let mut leases = client_leases(todo, client_id).await?;
+        leases.retain(|lease| !retiring_sessions.contains(&lease.job_id));
         if leases.is_empty() {
             return Ok(());
         }
@@ -829,6 +838,10 @@ pub(crate) async fn relinquish_client_leases(
                         job_id = %job_id,
                         "profile change: job already has a submission record; deleted stale lease"
                     );
+                }
+                pipette_pipeline::queue_maintenance::LeaseResolution::RetiringSession => {
+                    tracing::info!(job_id = %job_id, "profile change: ended the session lease");
+                    retiring_sessions.insert(job_id);
                 }
                 pipette_pipeline::queue_maintenance::LeaseResolution::Gone => {
                     // Either another actor resolved it (fine) or an in-flight
@@ -1075,7 +1088,7 @@ async fn process_batch_item(
     }
 
     let requested_flags = if !held && client_supplied_job_id {
-        match bind_claim(state, &submission, &job_id, client_id).await {
+        match bind_claim(state, &mut submission, &job_id, client_id).await {
             Ok(flags) => Some(flags),
             Err(e) => return reject_batch_item(index, &e),
         }
@@ -1171,7 +1184,6 @@ pub async fn submit_benchmark_batch(
 mod tests {
     use std::sync::Arc;
 
-    use anyhow::Context;
     use rstest::rstest;
     use serde_json::json;
 
@@ -1334,6 +1346,7 @@ mod tests {
                     &job,
                     &client,
                     locator_expiry + jiff::SignedDuration::from_hours(1),
+                    LeaseRenewal::Heartbeat,
                 )
                 .await?;
             assert!(
@@ -1355,39 +1368,53 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    #[case::expired_benchmark(false, -120, true)]
+    #[case::live_session_past_hard_limit(true, 120, true)]
+    #[case::expired_session(true, -120, false)]
     #[tokio::test]
-    async fn verify_claim_renews_expired_but_present_lease() -> anyhow::Result<()> {
-        let Some((todo, _db)) = todo_store().await? else {
+    async fn verify_claim_checks_expiry_for_sessions(
+        #[case] session: bool,
+        #[case] minutes_left: i64,
+        #[case] accepted: bool,
+    ) -> anyhow::Result<()> {
+        let Some((todo, db)) = todo_store().await? else {
             return Ok(());
         };
         let client = ClientId::try_new("ev1_me")?;
         let job = JobId::new_unchecked("550e8400-e29b-41d4-a716-446655440000");
 
-        let old_expiry = Timestamp::now() - jiff::SignedDuration::from_hours(2);
+        let old_expiry = Timestamp::now() + jiff::SignedDuration::from_mins(minutes_left);
+        let body = if session {
+            json!({"spec": {"benchmark": "session", "max_duration": 3600}})
+        } else {
+            json!({})
+        };
         seed_leased_until(
             &todo,
             job.as_str(),
             ExpiresAt::Never,
             &client,
             old_expiry,
-            &json!({}),
+            &body,
         )
         .await?;
+        if session {
+            db.execute("UPDATE queue_jobs SET leased_at = clock_timestamp() - interval '2 hours'")
+                .await?;
+        }
 
-        let new_expiry = Timestamp::now() + jiff::SignedDuration::from_hours(1);
-        verify_claim(&todo, &job, &client, new_expiry).await?;
-
-        let expiry = todo
-            .leases_for_client(&client)
-            .await?
-            .into_iter()
-            .find(|lease| lease.job_id == job)
-            .map(|lease| lease.lease_expiry)
-            .context("lease should still exist after renewal")?;
-        assert!(
-            expiry > Timestamp::now(),
-            "lease expiry should be renewed into the future"
-        );
+        let before = todo.leases_for_client(&client).await?;
+        let new_expiry = Timestamp::now() + jiff::SignedDuration::from_hours(3);
+        let outcome = verify_claim(&todo, &job, &client, new_expiry).await;
+        let after = todo.leases_for_client(&client).await?;
+        if accepted {
+            outcome?;
+            assert!(after[0].lease_expiry > before[0].lease_expiry);
+        } else {
+            assert!(matches!(outcome, Err(AppError::NotFound(_))), "{outcome:?}");
+            assert_eq!(after, before);
+        }
         Ok(())
     }
 

@@ -1,9 +1,6 @@
 # `POST /api/v1/model-params`
 
-Takes `{model_key, total_millions, active_millions?, note?}`: `model_key` is
-any name that table lookup reads (`LiquidAI/LFM2-700M-GGUF`, a vault id), and
-the row is keyed by its normalized form. It is read under its former name
-`model` too; a body naming both is a `400`. Who may write which row is
+Who may write which row is
 [who writes which row](../model-params.md#who-writes-which-row).
 
 ## Statuses

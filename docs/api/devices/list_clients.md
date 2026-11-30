@@ -12,10 +12,6 @@ fleet grant and the same `status` filter. Use `GET /api/v1/clients/capabilities`
 prepare a job's `requires` set. Use the client routes to identify clients with
 a specific flag.
 
-**Both grants read the whole fleet today**: `read_clients` means the clients
-the caller's plans can reach, and no per-submitter device restriction can be
-recorded yet.
-
 ## Query parameters
 
 The OpenAPI document ([the OpenAPI document](../../httpapi.md#15-the-openapi-document)) lists the parameters,
@@ -23,13 +19,14 @@ the repeatable capability and tag filters among them, with the paging of
 [pagination](../../httpapi.md#13-pagination). An absent `status` means **every** status on this
 route. `owned` and `org_id` are one choice: both together are a `400`.
 
-**`org_id` is roster data, so it is gated, not only a filter.** Which devices
-an organization owns says who belongs to it, so the filter takes
-`read_orgs` over that organization, as [`GET /api/v1/orgs/{org_id}/clients`](list_org_clients.md) does: `403`
-without the grant, `404` for an organization outside its scope or one that does
-not exist. `org_id` on the owned listings
-([`GET /api/v1/campaigns`](../campaigns/list_campaigns.md)) only narrows, and answers an
-empty page outside the caller's reach.
+The `org_id` filter accepts the caller's own organization. With `read_any_orgs`,
+it accepts any organization. Like
+[`GET /api/v1/orgs/{org_id}/clients`](list_org_clients.md), this endpoint returns
+`404` if the organization does not exist or the caller cannot access it.
+
+On [`GET /api/v1/campaigns`](../campaigns/list_campaigns.md), `org_id` limits the
+results to one organization. The campaign endpoint returns an empty page if the
+caller cannot access that organization.
 
 **The app's fleet pages default to `approved` where this route defaults to
 neither.** A fleet is read to see what can take work, so that is the page a
@@ -81,6 +78,5 @@ is noise.
 |--------|------|
 | 200 | The [pagination](../../httpapi.md#13-pagination) envelope of `ClientListRow`s |
 | 400 | `status` is invalid, `owned` is not `true` or `false`, `org_id` is not an `org_…` id, both `owned` and `org_id` are present, `limit` is zero or above the configured maximum, `cursor` is malformed, a tag is invalid, a capability flag is not canonical, or a flag list is empty |
-| 401 | Missing or invalid auth headers, or an `X-Client-Id` that is not a `user_…` |
-| 403 | Caller holds neither `read_clients` nor `read_any_clients`, or names an `org_id` without `read_orgs` |
-| 404 | `org_id` names an organization outside the caller's roster read, or none |
+| 403 | The caller has neither `read_clients` nor `read_any_clients` |
+| 404 | The organization named by `org_id` does not exist, or the caller cannot access it |

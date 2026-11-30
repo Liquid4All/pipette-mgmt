@@ -413,8 +413,9 @@ pub enum BenchmarkResultData {
     /// One traversal of an image + text corpus (DSpark), with speculation on or
     /// off as the cell said. Counters, every `..._ms` a sum over the traversal:
     /// `prompt_ms` / `predicted_ms` on the runtime's clock, `ttft_ms` /
-    /// `decode_ms` / `e2e_ms` on the client's around the request. A basis:
-    /// target forward passes are `generated - accepted`, so not carried.
+    /// `decode_ms` / `e2e_ms` on the client's around the request. The decode
+    /// forward count stays in the client's record: `generated - accepted` is
+    /// not that count, since accepted includes drafts the stop token discarded.
     VlSpecDecode {
         /// Turns the traversal covered. The server divides by it, so it must
         /// be `> 0`.
@@ -428,7 +429,7 @@ pub enum BenchmarkResultData {
         /// Client clock, first token to last token.
         vl_spec_decode_decode_ms: f64,
         /// Client clock, send to the end of the stream. Must be `> 0` and at
-        /// least `ttft + decode`.
+        /// least `ttft + decode`, less 0.1% for `f32` rounding.
         vl_spec_decode_e2e_ms: f64,
         /// With speculation on, always `>` the accepted-token count, so the
         /// accept length's denominator is positive.
@@ -440,10 +441,10 @@ pub enum BenchmarkResultData {
         vl_spec_decode_drafted_tokens: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         vl_spec_decode_accepted_tokens: Option<u64>,
-        /// Σ over turns of `generated / (generated - accepted)`, present
-        /// exactly when speculation was on. Over `turns`, the request-mean
-        /// accept length (SGLang's `spec_accept_length`), which the pooled
-        /// counters cannot give.
+        /// Σ over turns of `(generated - 1) / decode_forwards`, on the runtime's
+        /// own decode forward count, present exactly when speculation was on.
+        /// Over `turns`, the request-mean accept length, which the pooled
+        /// counters cannot give; SGLang's `spec_accept_length` reads one higher.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         vl_spec_decode_turn_accept_length_sum: Option<f64>,
     },
@@ -461,7 +462,25 @@ pub enum BenchmarkResultData {
     },
     /// The session duration in whole seconds. Keep this variant last so that
     /// another result with an extra `session_duration` keeps its original type.
-    Session { session_duration: u64 },
+    Session {
+        session_duration: u64,
+        /// How the session ended. The server records it in the session's
+        /// audit entries.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_end: Option<SessionExit>,
+    },
+}
+
+/// How the device says a session ended, in the `session_end` field of a
+/// session result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SessionExit {
+    /// The session user ended the session from inside.
+    Exited,
+    /// The device ended the session at its hard limit.
+    HardLimit,
 }
 
 impl BenchmarkResultData {
@@ -961,7 +980,10 @@ mod tests {
         decision_latency_request_ms: 1.0, decision_latency_request_ms_stddev: None,
         decision_latency_batch_ms: None, decision_latency_batch_ms_stddev: None,
     }, BenchmarkType::DecisionLatency)]
-    #[case::session(BenchmarkResultData::Session { session_duration: 90 }, BenchmarkType::Session)]
+    #[case::session(
+        BenchmarkResultData::Session { session_duration: 90, session_end: None },
+        BenchmarkType::Session
+    )]
     fn benchmark_type_matches_the_variant(
         #[case] data: BenchmarkResultData,
         #[case] expected: BenchmarkType,
@@ -1182,14 +1204,20 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_session_payload_leaves_out_its_empty_descriptors() -> anyhow::Result<()> {
+    #[rstest]
+    #[case::omitted_end(None, None)]
+    #[case::explicit_end(Some(crate::SessionExit::HardLimit), Some("hard_limit"))]
+    fn a_session_payload_leaves_out_its_empty_descriptors(
+        #[case] session_end: Option<crate::SessionExit>,
+        #[case] wire_end: Option<&str>,
+    ) -> anyhow::Result<()> {
         let payload = BenchmarkSubmissionPayload {
             benchmark_id: "session".to_string(),
             model_descriptor: String::new(),
             runtime_descriptor: String::new(),
             result: BenchmarkResultData::Session {
                 session_duration: 90,
+                session_end,
             },
             ..sample_payload()
         };
@@ -1197,10 +1225,15 @@ mod tests {
         assert_eq!(value.get("model_descriptor"), None);
         assert_eq!(value.get("runtime_descriptor"), None);
         assert_eq!(value["session_duration"], 90);
+        assert_eq!(
+            value.get("session_end"),
+            wire_end.map(serde_json::Value::from).as_ref()
+        );
         let input = crate::SuccessInput::try_from(&payload)?;
         assert_eq!(input.model_descriptor, None);
         assert_eq!(input.runtime_descriptor, None);
         assert_eq!(input.session_duration, Some(90));
+        assert_eq!(input.session_end, session_end);
         assert_eq!(
             serde_json::from_value::<BenchmarkSubmissionPayload>(value)?,
             payload

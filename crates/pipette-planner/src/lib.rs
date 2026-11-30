@@ -34,7 +34,10 @@ pub enum PlanParseError {
     Invalid(#[from] toml::de::Error),
     #[error("the document is not a valid scheduler plan")]
     Structure(#[from] SchedulerPlanError),
-    #[error("benchmark `{benchmark}` is a session. A plan cannot name a session.")]
+    #[error(
+        "benchmark `{benchmark}` is a session. A plan cannot name a session; file one with \
+         POST /api/v1/sessions."
+    )]
     RootSession { benchmark: BenchmarkId },
     /// The bare `NAME` form, which inherits the device's own value, is allowed.
     #[error(

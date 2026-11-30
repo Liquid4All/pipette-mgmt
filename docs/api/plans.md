@@ -34,10 +34,8 @@ cancelled by whoever administers it, as its owner stands now, whoever filed
 the plan. A plan filed outside every campaign is its filer's, and one attributed
 to **nobody** there takes the wider grant.
 
-`GET /api/v1/plans/{plan_id}/explain` carries a second, independent gate:
-`read_clients` decides how much of the *fleet* the answer names, and a
-submitter with neither fleet grant still reads the scheduling state for its own plan
-([two gates](plans/explain_plan.md#two-gates-and-why-they-are-separate)).
+`GET /api/v1/plans/{plan_id}/explain` has a second gate on how much of the
+fleet it names ([two gates](plans/explain_plan.md#two-gates-and-why-they-are-separate)).
 
 ## Plan statuses
 

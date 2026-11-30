@@ -10,5 +10,6 @@ pub mod descriptor_catalog;
 pub mod model_params;
 pub mod orgs;
 pub mod plans;
+pub mod sessions;
 pub mod users;
 pub mod vault;

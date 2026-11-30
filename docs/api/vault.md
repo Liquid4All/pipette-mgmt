@@ -66,9 +66,7 @@ operators, once for devices.
   it claimed names it; the server checks the owner, not the job, so the bytes
   are fetchable by every working device the organization owns.
 - `manage_any_orgs` reaches every resource, read and write. **`read_any_orgs`
-  does not**: that name is the roster read, documented as who exists and who
-  belongs where rather than what anything holds, and private weights are not
-  roster data.
+  does not** ([why](../vault.md#who-may-fetch)).
 
 Any other device is not granted a job naming the resource:
 a claim puts it back in the queue and denies it to the device, and a heartbeat
@@ -78,11 +76,11 @@ lease back the same way
 reports for such a job is refused with `403`
 ([`POST /benchmarks`](../httpapi.md#273-errors)); a failure is taken.
 
-**A resource may only ever name its own owner's files.** A file is uploaded for
-one principal, and a description finds its files under the owner it names and
-nowhere else. Knowing a digest is not holding the file: an account that
-describes another organization's digest as its own is told no such file is
-uploaded for it, exactly as for a digest nobody holds.
+**A resource may only ever name its own owner's files.** A description finds
+its files under the owner it names and nowhere else: an account that describes
+another organization's digest as its own is told no such file is uploaded for
+it, exactly as for a digest nobody holds
+([why](../vault.md#the-two-keyspaces-and-why-the-split-is-the-boundary)).
 
 An **unowned device reaches nothing.** Registration is open, so a machine that
 registered itself and was never claimed is exactly the identity the vault must

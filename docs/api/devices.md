@@ -72,11 +72,21 @@ leave it out, and
 | Surface | Without either grant |
 |---|---|
 | [`GET /api/v1/clients`](devices/list_clients.md), [`GET /api/v1/clients/{client_id}`](devices/get_client.md), [`GET /api/v1/clients/capabilities`](devices/get_capability_vocabulary.md) | `403`: every field is a fleet fact |
+| [`GET /api/v1/sessions`](sessions/list_sessions.md): each session names its device | `403` |
 | The `warnings` of a filing route's report, and a plan's `warnings` and `progress_snapshot.starved_groups` | withheld tier |
 | [`GET /api/v1/plans/{plan_id}/explain`](plans/explain_plan.md): the `fleet` standing, clause ladder, roster and live match counts | withheld tier |
 | [`GET /api/v1/plans/{plan_id}/jobs`](plans/list_plan_jobs.md): lease holders and, with `results=true`, the device that ran each job and the reason it failed (its `failure_code` is served as recorded); the same in [`results.csv`](plans/get_plan_results_csv.md) | withheld tier |
 | The plan document, which names client ids and requirement sets: [`/document`](plans/get_plan_document.md), [`/variants`](plans/get_plan_variants.md) and a revision that starts from it ([variant edit](campaigns/edit_variants.md)) | withheld whole; `403` where the document is the whole response |
 | A job body in [`GET /api/v1/jobs/{job_id}/plans`](plans/list_job_plans.md) | keeps `job_id`, `expires_at` and `spec`, and drops its six eligibility fields |
+
+Each row closes a probe. The capability vocabulary gives the whole fleet's
+flags in one request. Lease holders let a submitter that names devices in a
+plan read which one took each job. The plan document holds the client ids and
+requirement sets a teammate wrote, and plan access follows the campaign.
+Results name the device twice: in the row, and in the free-text failure reason,
+where a job every eligible client failed lists their ids and a `lease_lost`
+reason lists the clients that lost it. The host CLI runs with operator storage
+access and uses the full tier.
 
 **The withheld tier keeps the route and drops the fleet**, so a submitter can
 still file a plan, read it and ask why it waits. It keeps the caller's own job
@@ -88,7 +98,7 @@ fields it drops. A document is withheld whole, from the
 account that filed it too, because one with its values removed would not
 round-trip into a revision. A job row's `planned` is served at both tiers: it
 is the job's spec without its secrets, and names no client and no requirement
-set.
+set. Anything added to `planned` must be reviewed against this rule.
 
 Every tiered body carries `fleet_detail`, `"full"` or `"withheld"`, so a
 withheld count reads apart from a zero one. What remains at the withheld tier
@@ -109,7 +119,7 @@ A `ClientListRow` is the stored record plus what the server reads beside it.
 | `reindex_pending` | The device takes no work until `queue-maintenance` re-evaluates its eligible jobs |
 | `last_seen_at` | The device's last verified, signed request to any device route, a refused one included, to within about a minute; `null` when the server holds no stamp. Age never clears it |
 | `backlog` | `job_count`, the queued jobs the device could claim (unleased, before their deadline, not denied by the device), counted at `counted_at`, the time of the request; `null` when the server cannot count them |
-| `contact_email` | Present only for a caller that administers the device ([The scope](#the-scope)), wherever a user reads a device record, the organization's roster and overview included |
+| `contact_email` | Present only for a caller that administers the device ([The scope](#the-scope)), wherever a user reads a device record, the organization's roster and overview included. It is often a personal address, and `read_clients` reaches the whole fleet |
 
 The count follows the eligible index: a job counts after a `queue-maintenance`
 run indexes it for the device. A lease, a denial or a deadline changes the count
@@ -199,9 +209,12 @@ The routes under `/api/v1/clients/{client_id}/permissions`
 ([`PATCH`](devices/amend_client_permissions.md) amends,
 [`PUT`](devices/set_client_permissions.md) replaces).
 
-What a device may do once it is approved
-([permissions](users.md#permissions)): `submit_results`,
-`perform_work`, both or neither.
+An approved device can hold zero or more of these [permissions](users.md#permissions).
+
+- `submit_results`
+- `perform_work`
+- `host_sessions`
+
 [`pipette-mgmt clients permission`](../cli.md#pipette-mgmt-clients-permission-addremovesetlist)
 writes the same object.
 The scope is the other writes' ([The scope](#the-scope)): a device the
@@ -227,8 +240,14 @@ inferred at read time. A registration holds `submit_results` alone, which is
 what a device that benchmarks itself and submits needs. A key minted here
 carries no template, so its devices hold that default too; a host-minted key
 may carry a template, an empty one included, and its devices hold exactly that.
-`perform_work` is never a default: grant it once a lab device has registered. A
-device with no permissions object holds nothing until it is granted.
+`perform_work` is never a default. Grant it after the lab device registers.
+
+`host_sessions` is never a default. Grant it to a device that accepts session
+jobs. It is independent of `perform_work`. The server returns the `session`
+catalog entry to an approved device with `host_sessions`
+([`GET /benchmarks`](../httpapi.md#25-get-benchmarks)). A device with no
+permissions object has no permissions. An operator can grant a permission to
+the device.
 
 A name a device cannot hold, any user permission among them, is a `400`. A
 device reads its own set at `GET /clients/me`, and cannot write it: a

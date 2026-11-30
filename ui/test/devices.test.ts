@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 import {
-  amendment, backlogDisagrees, backlogRows, capabilityFlags, deviceBranch, deviceTrail, handOver, listingName, listingPath, mayMintFor, mintRequest, namesOwner, usage,
+  amendment, backlogDisagrees, backlogRows, capabilityFlags, deviceBranch, deviceTrail, handOver, listingName, listingPath, mayMintFor, mintRequest, namesOwner, orgDeviceReference, usage,
 } from "../src/lib/devices";
 import { exactChoice, ownerOf } from "../src/lib/owners";
 import { days } from "../src/lib/preauth";
@@ -16,24 +16,44 @@ const reader = (permissions: UserPermission[], org_id?: string): OwnUserView => 
 const device = (fields: Partial<ClientDetail>): ClientDetail => ({
   client_id: "ev1_x", client_details: "", contact_email: "", organization: "", public_key: "",
   registered_at: "2026-10-01T00:00:00Z", status: "approved", derived_capabilities: [], permissions: [], tags: [],
-  reindex_pending: false, last_seen_at: null, backlog: null, backlog_by_campaign: null, may_administer: false, ...fields,
+  reindex_pending: false, last_seen_at: null, backlog: null, backlog_by_campaign: null, may_administer: false, may_open_session: false, ...fields,
 });
 
 const acme = { org_id: "org_acme", slug: "acme" };
+
+describe("organization aliases on the Devices page", () => {
+  test("resolves aliases for the fleet reader's own organization", () => {
+    const member = reader(["read_clients"], acme.org_id);
+    expect(orgDeviceReference("ACME", member)).toBe("acme");
+    expect(orgDeviceReference("\u0085Acme ", member)).toBe("acme");
+    expect(orgDeviceReference(" org_acme ", member)).toBe("acme");
+    expect(orgDeviceReference("org_acme", member)).toBe("org_acme");
+    expect(orgDeviceReference("new", { ...member, org_id: "org_new", org_slug: "new" })).toBe("org_new");
+  });
+
+  test("keeps other references for normal lookup", () => {
+    expect(orgDeviceReference("RIVAL", reader(["read_clients"], acme.org_id))).toBe("RIVAL");
+    expect(orgDeviceReference("\uFEFFacme", reader(["read_clients"], acme.org_id))).toBe("\uFEFFacme");
+    expect(orgDeviceReference("ACME", reader(["read_clients", "read_orgs"], acme.org_id))).toBe("ACME");
+    expect(orgDeviceReference("ACME", reader([], acme.org_id))).toBe("ACME");
+  });
+});
 
 describe("the branch a device's page sits under", () => {
   test("nobody's is the server's", () => {
     expect(deviceBranch(device({}), reader(["read_orgs"]), null)).toEqual({ kind: "server" });
   });
 
-  test("an organization's for a reader of its roster the tree holds it for, else the fleet", () => {
+  test("uses the organization branch when the reader can list its inventory", () => {
     const held = device({ owner: { type: "org", org_id: "org_acme" } });
-    expect(deviceBranch(held, reader(["read_orgs"], "org_acme"), acme))
-      .toEqual({ kind: "org", org_id: "org_acme", slug: "acme", count: null });
-    // A scoped device administrator, who reads no roster.
-    expect(deviceBranch(held, reader(["manage_clients"], "org_acme"), acme)).toEqual({ kind: "all" });
-    expect(deviceBranch(held, reader(["read_orgs"]), null)).toEqual({ kind: "all" });
-    expect(deviceBranch(held, reader(["read_orgs"], "org_globex"), acme)).toEqual({ kind: "all" });
+    const branch = { kind: "org", org_id: "org_acme", slug: "acme", count: null };
+    expect(deviceBranch(held, reader(["read_clients"], "org_acme"), acme)).toEqual(branch);
+    expect(deviceBranch(held, reader(["manage_clients"], "org_acme"), acme)).toEqual(branch);
+    expect(deviceBranch(held, reader(["read_clients", "read_orgs"], "org_acme"), acme)).toEqual(branch);
+    expect(deviceBranch(held, reader(["read_clients", "read_any_orgs"], "org_globex"), acme)).toEqual(branch);
+    expect(deviceBranch(held, reader(["read_orgs"], "org_acme"), acme)).toEqual({ kind: "all" });
+    expect(deviceBranch(held, reader(["read_clients", "read_any_orgs"]), null)).toEqual({ kind: "all" });
+    expect(deviceBranch(held, reader(["read_clients", "read_orgs"], "org_globex"), acme)).toEqual({ kind: "all" });
   });
 
   test("each branch goes back to its listing", () => {
@@ -45,11 +65,15 @@ describe("the branch a device's page sits under", () => {
   });
 
   test("a device's trail is its branch's section, then its listing", () => {
-    expect(deviceTrail({ kind: "all" })).toEqual([{ label: "Fleet", href: "/app/clients" }]);
-    expect(deviceTrail({ kind: "server" }))
+    expect(deviceTrail({ kind: "all" }, false)).toEqual([{ label: "Fleet", href: "/app/clients" }]);
+    expect(deviceTrail({ kind: "server" }, false))
       .toEqual([{ label: "Server" }, { label: "Unclaimed devices", href: "/app/server/devices" }]);
-    expect(deviceTrail({ kind: "org", ...acme, count: null }))
-      .toEqual([...[{ label: "Organizations", href: "/app/orgs" }, { label: "acme", href: "/app/orgs/acme" }], { label: "Devices", href: "/app/orgs/acme/devices" }]);
+    const branch = { kind: "org" as const, ...acme, count: null };
+    const devices = { label: "Devices", href: "/app/orgs/acme/devices" };
+    expect(deviceTrail(branch, true)).toEqual([
+      { label: "Organizations", href: "/app/orgs" }, { label: "acme", href: "/app/orgs/acme" }, devices,
+    ]);
+    expect(deviceTrail(branch, false)).toEqual([{ label: "Organizations" }, { label: "acme" }, devices]);
   });
 
   test("an organization's listing names the organization the tree opens", () => {

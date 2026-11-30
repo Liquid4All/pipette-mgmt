@@ -76,7 +76,6 @@ The route also answers the errors every filing answers
 | 200 | A dry run, or the progress stream for `Accept: application/x-ndjson` |
 | 201 | The campaign is created, with the report on its first plan |
 | 400 | `name` is missing, empty or too long, `owner` is not an organization id or names one that does not exist, `owner` is omitted by a caller in no organization, the query string carries a parameter this route does not list, or the document is refused for a reason [the filing errors](../campaigns.md#errors) list. Or HuggingFace refuses the import of a job's model, for a reason that [the filing errors](../campaigns.md#errors) list |
-| 401 | Missing or invalid auth headers, or a device signed ([filing errors](../campaigns.md#errors)) |
 | 403 | The owner is outside the caller's scope, or the caller lacks `submit_plans` |
 | 413 | The body is over `plan_body_limit_bytes` ([request size limits](../../httpapi.md#12-request-size-limits)). Nothing is written |
 | 415 | The `Content-Type` is not `application/toml` |

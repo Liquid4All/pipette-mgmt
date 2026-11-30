@@ -6,7 +6,7 @@ use anyhow::Context;
 use jiff::Timestamp;
 use serde_json::Value;
 
-use pipette_core::benchmark::Benchmark;
+use pipette_core::benchmark::{Benchmark, with_session_entry};
 use pipette_core::config::Config;
 use pipette_core::eval_sample_result::EvalSampleResult;
 use pipette_core::warehouse;
@@ -40,7 +40,8 @@ use crate::vault_label::{Fill, unlabelled_resources};
 pub async fn run_process_submissions(config: &Config, stores: Stores) -> anyhow::Result<()> {
     let chunk_limit = config.score_chunk_size;
 
-    let catalog = crate::org_catalog::load_server_catalog(&*stores.catalog).await?;
+    let public = with_session_entry(stores.catalog.load_catalog().await?)?;
+    let catalog = crate::org_catalog::server_catalog(&*stores.catalog, &public).await?;
     let model_table = ModelParamTable::load(stores.model_params.as_ref()).await?;
     let models = PassTable::new(&model_table);
     let http_client = crate::http_client::builder_for(&config.evals_server_url)

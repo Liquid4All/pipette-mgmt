@@ -238,12 +238,14 @@ pub use submission::{
     ByteCountRangeError, ELLIPSIS, FailureCode, FailureInput, JobAccepted, MAX_CLIENT_EXTRAS_BYTES,
     MAX_DEVICE_READINGS_BYTES, MAX_READINESS_GATE_WAITS_BYTES, MAX_RUNTIME_OUTPUT_BYTES,
     MemoryObservation, NonNegativeMillis, NonNegativeMillisError, PositiveMillis,
-    PositiveMillisError, RuntimeOutput, SampleCompletion, Submission, SubmissionInput,
+    PositiveMillisError, RuntimeOutput, SampleCompletion, SessionExit, Submission, SubmissionInput,
     SuccessInput, keep_last_elements, keep_tail,
 };
 
 mod run;
-pub use run::{DeclaredBound, RunRequest, RunRequestError, RunResponse, TurnObservation};
+pub use run::{
+    DEFAULT_REPS, DeclaredBound, RunRequest, RunRequestError, RunResponse, TurnObservation,
+};
 
 // The HTTP API's bodies: the device protocol and `/api/v1`, one module per
 // route resource.
@@ -317,6 +319,12 @@ pub use plans::{
     PlanVariants, PlanView, PlannedImport, ProgressSnapshot, ReplacedModel, RequestedScope,
     RestoredVariant, RestoredVariantError, RevisionChange, StarvedClauses, StarvedGroup,
     UndecodableClaim, UpdatePlanRequest, Warning, WarningKind, unmatched_warning,
+};
+
+mod sessions;
+pub use sessions::{
+    OpenSessionRequest, SessionEndCause, SessionFiled, SessionHistoryRow, SessionJob,
+    SessionListQuery, SessionReadyReport, SessionSpec, SessionState, SessionView,
 };
 
 mod campaigns;

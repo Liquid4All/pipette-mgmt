@@ -1,8 +1,6 @@
 # `GET /api/v1/campaigns/{campaign_id}/tags`
 
-Every tag of the campaign, newest first, as `PlanTags`
-([the OpenAPI document](../../httpapi.md#15-the-openapi-document)). Each
-`PlanTag` names its `plan_id`, `name`, `message`, `tagger` and `created_at`.
+Every tag of the campaign, newest first.
 [`POST`](create_plan_tag.md) on this path makes one.
 
 ## Statuses

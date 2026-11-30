@@ -33,7 +33,8 @@ pub enum UserPermissionGroup {
     /// Everything inside **one** organization, its own: a member's plans, and
     /// its people, devices, campaigns, benchmarks and vault. Only bare verbs,
     /// so it never reaches another organization; an account holding it in no
-    /// organization administers nothing.
+    /// organization administers nothing. This group has no session permissions.
+    /// An operator grants `open_sessions` by name.
     OrgAdmin,
 }
 
@@ -69,6 +70,8 @@ impl UserPermissionGroup {
                 UserPermission::ManageAnyOrgs,
                 UserPermission::ManageAnyClients,
                 UserPermission::EditAnyCatalog,
+                UserPermission::OpenAnySessions,
+                UserPermission::CancelAnySessions,
             ],
         }
     }
@@ -471,6 +474,9 @@ mod tests {
     #[case(UserPermission::ReadAnyOrgs, "read_any_orgs")]
     #[case(UserPermission::EditCatalog, "edit_catalog")]
     #[case(UserPermission::EditAnyCatalog, "edit_any_catalog")]
+    #[case(UserPermission::OpenSessions, "open_sessions")]
+    #[case(UserPermission::OpenAnySessions, "open_any_sessions")]
+    #[case(UserPermission::CancelAnySessions, "cancel_any_sessions")]
     fn a_permission_round_trips_through_its_wire_name(
         #[case] permission: UserPermission,
         #[case] name: &str,
@@ -555,9 +561,11 @@ mod tests {
         // Every `_any_` name, in wire-name order.
         &[
             UserPermission::CancelAnyPlans,
+            UserPermission::CancelAnySessions,
             UserPermission::EditAnyCatalog,
             UserPermission::ManageAnyClients,
             UserPermission::ManageAnyOrgs,
+            UserPermission::OpenAnySessions,
             UserPermission::ReadAnyClients,
             UserPermission::ReadAnyOrgs,
             UserPermission::ReadAnyPlans,
@@ -608,12 +616,11 @@ mod tests {
         Ok(())
     }
 
-    /// The vocabulary is sixteen names and no more. The count is the point: a
-    /// hard number makes the next addition a decision.
+    /// The fixed count forces a review when the permission vocabulary grows.
     #[test]
-    fn the_vocabulary_holds_sixteen_names() {
-        assert_eq!(UserPermission::iter().count(), 16);
-        assert_eq!(UserPermission::VARIANTS.len(), 16);
+    fn the_vocabulary_holds_nineteen_names() {
+        assert_eq!(UserPermission::iter().count(), 19);
+        assert_eq!(UserPermission::VARIANTS.len(), 19);
     }
 
     /// A name outside this vocabulary, a client's included, is refused; the
@@ -667,6 +674,12 @@ mod tests {
     #[case::read_clients(UserPermission::ReadClients, &["read_clients"])]
     #[case::edit_catalog(UserPermission::EditCatalog, &["edit_catalog"])]
     #[case::edit_any_catalog(UserPermission::EditAnyCatalog, &["edit_any_catalog", "edit_catalog"])]
+    #[case::open_sessions(UserPermission::OpenSessions, &["open_sessions"])]
+    #[case::open_any_sessions(
+        UserPermission::OpenAnySessions,
+        &["open_any_sessions", "open_sessions"]
+    )]
+    #[case::cancel_any_sessions(UserPermission::CancelAnySessions, &["cancel_any_sessions"])]
     fn a_permission_resolves_to_its_closure(
         #[case] permission: UserPermission,
         #[case] expected: &[&str],
@@ -689,12 +702,12 @@ mod tests {
         Ok(())
     }
 
-    /// Each `_any_` scope grants its own scope. Stated over the vocabulary
-    /// rather than case by case, so a new `_any_` member is covered the day it
-    /// is added.
+    /// Each `_any_` permission implies its own scope except `cancel_any_sessions`.
+    /// The `open_sessions` permission lets the opener cancel their session.
     #[test]
     fn every_any_scope_implies_its_own_scope() -> anyhow::Result<()> {
         UserPermission::iter()
+            .filter(|permission| *permission != UserPermission::CancelAnySessions)
             .filter_map(|permission| {
                 let own = permission.as_ref().replace("_any_", "_");
                 (own != permission.as_ref()).then_some((permission, own))
@@ -768,8 +781,10 @@ mod tests {
     )]
     #[case(
         UserPermissionGroup::ServerAdmin,
-        &["cancel_any_plans", "cancel_plans", "edit_any_catalog", "edit_catalog", "manage_any_clients",
-          "manage_any_orgs", "manage_clients", "manage_orgs", "read_any_clients", "read_any_orgs",
+        &["cancel_any_plans", "cancel_any_sessions", "cancel_plans", "edit_any_catalog", "edit_catalog",
+          "manage_any_clients",
+          "manage_any_orgs", "manage_clients", "manage_orgs", "open_any_sessions", "open_sessions",
+          "read_any_clients", "read_any_orgs",
           "read_any_plans", "read_clients", "read_orgs", "read_plans", "submit_any_plans",
           "submit_plans"]
     )]

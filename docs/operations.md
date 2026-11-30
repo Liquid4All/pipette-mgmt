@@ -55,24 +55,44 @@ before that.
 ### 2.2. Connection timeouts
 
 `serve` speaks HTTP/1.1 only, as the server library bounds no HTTP/2
-connection's idle time. It closes a connection that does not finish its request
-headers within `read_timeout_secs` (default 75 seconds), and fails a request
-whose body sends nothing for that long (`408`). The header timeout covers an
-idle keep-alive connection too, so set `read_timeout_secs` above the idle
-timeout of the load balancer in front (the ALB default is 60 seconds): the
-balancer must close an idle connection first, or a request it sends on one the
-server is closing fails with `502`. Raise both together when you raise the idle
-timeout for long imports
-([§5.7](#57-outbound-access-to-huggingface)).
+connection's idle time. `read_timeout_secs` and `max_connections` are in
+`config.rs`; a stalled body gets `408`. Set `read_timeout_secs` above the idle
+timeout of the load balancer in front (the ALB default is 60 seconds), or a
+request it sends on a connection the server is closing fails with `502`, and
+raise both together when you raise the idle timeout for long imports
+([§5.7](#57-outbound-access-to-huggingface)). The connection cap is shared by
+all clients, so one host holding idle or slow connections can fill it: the
+listener must only be reachable from the load balancer or proxy
+([§5.6](#56-network-exposure-and-tls)), which completes request headers before
+it opens a connection to the server.
 
-A body that trickles in, or an answer the client never reads, has no time
-bound. `serve` instead holds at most `max_connections` (default 512)
-connections at once; a further one waits in the listen backlog until one
-closes. Keep it below the process's open-file limit. The cap is shared by all
-clients, so one host holding idle or slow connections can fill it: the listener
-must only be reachable from the load balancer or proxy
-([§5.6](#56-network-exposure-and-tls)), which completes request headers before it
-opens a connection to the server.
+### 2.3. Deploying and rolling back a release
+
+A release that adds a migration deploys in two steps. Run `db migrate` from the
+new binary, then deploy it ([cli.md](cli.md#pipette-mgmt-db-migrate---to-version---dry-run-and-db-check)).
+`serve` runs `db check`, which refuses a schema behind its binary.
+
+To roll back, pick the target first. A build without migration `0043` reads
+plan membership from `plan_jobs`, which `0044` drops, and is no target ([storage.md](storage.md#a-drop-that-a-rollback-build-needs-ships-a-down-script-that-restores-it)).
+Every allowed target has migration `0043`, so a rollback never moves the schema
+below it.
+
+1. **Before a rollback to a build that has migration `0043` and still writes
+   `plan_jobs`**: run `db migrate --to 43` from the current binary and
+   deploy only after the command ends. Undoing `0044` creates `plan_jobs` again
+   from the spans, which can take minutes.
+2. **For any other target,** roll the service back. `db check` passes a newer
+   schema, because each migration adds to it or drops only what no allowed
+   target uses, so the older binary needs no schema change.
+3. **To move the schema down anyway,** run `db migrate --to <the target's
+   latest migration> --dry-run` and then without `--dry-run`, from the newer
+   binary: it alone holds the down scripts, and an older one refuses a
+   migration it does not have. Read the down scripts it names first: undoing
+   `0045` drops every plan tag, and undoing `0050` drops every descriptor family
+   logo, and `0051` the data-URI ones and any over 2,048 characters.
+
+A newer binary deployed again later runs `db migrate` as in the first
+paragraph.
 
 ## 3. Cron setup
 
@@ -300,7 +320,7 @@ jobs are torn down. Set it above the longest expected ingest
 [policies](api/campaign-groups.md#when-a-policy-acts) that are on. It reads
 their results from pipette-duckdb, so while a policy is on the host needs a
 `[duckdb]` section
-([storage.md](storage.md#what-pipette-mgmt-reads-from-pipette-duckdb)); without
+([warehouse.md](warehouse.md#what-pipette-mgmt-reads-from-pipette-duckdb)); without
 one every run fails with a `WARN` that names it. The pass starts no member
 once the run is more than 60 s past its start, the cron's cadence, so a run
 holds back the next run's lease recycling by at most one member's read and
@@ -400,8 +420,12 @@ filing waits for its interval`. The log includes `interval_secs`, `remaining`,
   and their rows, one pipette-duckdb read. A write that fails is a
   failed item. After the `WARN` `queue-maintenance: failed to record the
   re-runs a campaign group filing queued`, which names the campaign and the
-  plan (`filed`), run `db backfill-rerun-results` for the group
-  ([§3.6](#36-record-the-re-runs-filed-before-migration-0037)). After the
+  plan (`filed`), run
+  `pipette-mgmt db backfill-rerun-results <group_id>` with the deployed release
+  and its config
+  ([cli.md](cli.md#pipette-mgmt-db-backfill-rerun-results-group_id)); its
+  config needs a `[duckdb]` section, and a second run records only the rows
+  still missing. After the
   `WARN` `queue-maintenance: failed to record how a campaign group member's
   re-runs answered`, the run files nothing for the member and keeps none of its
   state, so the next run reads those re-runs again and records their outcome.
@@ -415,81 +439,17 @@ deadline, which compares the filing host's `created_at`. Keep all hosts
 NTP-synced; a lagging maintenance clock is harmless, so single-host or
 shared-clock deployments are inherently safe.
 
-**Log lines.** Alarms and dashboards can match these `INFO` lines, each
-carrying its figures as fields:
+**Log lines.** Alarms match two `INFO` lines; their fields are in the code
+(`queue_maintenance.rs` and `group_policies.rs`). `queue-maintenance: run
+finished` closes a completed run, with `duration_ms` and `failed_items`; a run
+that stops on an error logs no summary, so the duration alarm gets no point
+from it. `queue-maintenance: policy pass finished` follows every run, a failed
+queue pass included, unless the policies cannot be read; alert when its
+`run_duration_ms` passes 5 minutes, since such a run holds back the next one's
+lease recycling.
 
-- `queue-maintenance: run finished`, once per completed run: the run's and each
-  phase's duration, the stored data it read (plans, probes, content keys, client
-  records), the CPU time, the slowest plan, and `failed_items` for a run that
-  skipped items and then exits non-zero. A run that stops on an error logs no
-  summary. `deadlines_restamped` counts the waiting jobs the run moved to the
-  earliest horizon of their plans
-  ([plan-ingestion.md §7](plan-ingestion.md#the-duplicate-job-merge)).
-
-  `plans_full` counts the full manifests that the run reads. The run reads open
-  plans, their predecessors, and terminal plans that a cancel marker or a queued
-  job's membership marker names. An indexed job lookup also lets teardown
-  find cancelled plans for queued jobs without markers. The run reads no plan
-  summaries, so `plans_summary` is zero. `peak_rss_kib` reports the process's
-  peak resident memory in kibibytes (KiB). Each phase line also has this field.
-
-  `bodies_read` counts full job bodies that the run fetches from the
-  SQL queue. The count includes these reads:
-  - expiration
-  - lease retirement
-  - corrupt bodies, which each run reads again until the row is repaired
-
-  Cache hits and reads of matcher projections do not count.
-- `queue-maintenance: policy pass finished`, once per run with a `[database]`,
-  also after queue passes that stopped on an error: the `groups` with a policy
-  on and the `groups_skipped`, their `members`, the `members_read` and the
-  `members_not_reached` within the 60 s (members of groups with no policy on
-  left to clear included), the `members_unreadable` and `members_skipped`, the
-  `members_cleared` of groups with no policy on, the
-  `revisions` with their `rerun_jobs` and `marked_jobs`,
-  the `reruns_recorded` for them and the `reruns_judged`, whose outcome the run
-  recorded, `jobs_waiting_for_rows`, the `body_reads` of submission bodies for
-  answered jobs with no rows (including the second reads of re-run candidates),
-  the `body_reruns` that those bodies re-ran in
-  revisions that advanced, `members_waiting_for_devices`, the
-  `filings_deferred` that wait for the interval since the member's last
-  revision, `filings_not_advanced`, the `cancel_markers_written` on them,
-  `filings_stopped` by someone stopping the plan they revise, `refused_heads`,
-  `other_owner_members`, `jobs_left_for_good`, `models_missing_params`, the
-  keys the result rows it read lack a model params entry under,
-  `failed_items`, the pass's `duration_ms`, and `run_duration_ms` from the
-  run's start, the queue passes included. A pass that cannot read the policies
-  logs no line. Alert when `run_duration_ms` passes 5 minutes: such a run holds
-  back the next one's lease recycling.
-- `queue-maintenance: a campaign group filing re-runs a job on the rows of its
-  submission body`, once per job that a revision that advanced re-runs before
-  pipette-duckdb has its rows: the `group_id`, the `campaign_id`, the `job_id`
-  and the revision's plan (`filed`).
-- `queue-maintenance: result rows lack model params`, once per key and member
-  campaign while the group's `model_params` policy is on: the `campaign_id`,
-  the `key` an entry would take, and the `rows` and `jobs` read this run that
-  lack it.
-- `queue-maintenance: S3 and CPU work of a phase`, before the summary, once per
-  phase (`queue_passes`, `reconcile_plans`, `plan_index_gc`): HTTP attempts of
-  both S3 clients by outcome (`throttled` counts S3's `SlowDown`), the peak in
-  flight, the time waited, and the bodies decoded.
-- `queue-maintenance: refreshed a plan's progress snapshot`, per plan whose jobs
-  the pass probed or whose status changed, and
-  `queue-maintenance: plan status changed` with `from` and `to`. A plan that
-  fails gets the `WARN` `queue-maintenance: failed to reconcile a plan`.
-
-S3 request attempts that reach the HTTP connector without an answer log
-`S3 request attempt got no response`, with the client, method, path, host,
-wait time and error. The SDK's per-attempt timeout can end an attempt before
-that connector emits a log, so the request log does not count every slow
-attempt. The `object_store` client waits 5 s to connect and 30 s for a
-request. To fail a stalled maintenance read sooner, set
-`queue_maintenance_read_timeout_secs`.
-
-Each filing emits `plan job promotion latency` with its plan ID, completed
-promotion count, failure count, p50, p95, p99 and maximum call duration in
-milliseconds. The sample includes completed promotions before a filing error;
-in-flight promotions dropped on that error have no duration.
+A stalled S3 read logs `S3 request attempt got no response`; to fail a stalled
+maintenance read sooner, set `queue_maintenance_read_timeout_secs`.
 
 ### 3.2. Eligible index maintenance
 
@@ -569,121 +529,23 @@ manifest. Check the new campaign and plan, not only its HTTP status. Keep the
 original plan uncancelled while you retry; a later maintenance pass can then
 release its joined jobs to the successful filing.
 
-### 3.6. Record the re-runs filed before migration 0037
+### 3.6. Roll out session queue rules
 
-From the release that adds migration `0037`, the policy pass records each
-re-run it files ([§3.1](#31-job-queue-maintenance)). The re-runs it filed
-before have no row until `db backfill-rerun-results` records them
-([cli.md](cli.md#pipette-mgmt-db-backfill-rerun-results-group_id)). Run the
-command once, after the deploy, not before: until then the older binary still
-files re-runs and records none.
+Keep session filing disabled during the rollout. Older builds accept the
+newer schema and can still claim, renew, or recycle a session under the
+previous queue rules. The server disables session filing if its configuration
+omits `session_max_duration_secs`. `POST /api/v1/sessions` then answers `503`.
 
-1. Run `db migrate` before the deploy, as for every migration
-   ([§5](#5-docker-deployment)).
-2. Deploy the release.
-3. With the deployed release and its config, name each group whose policies
-   filed re-runs (`GET /api/v1/campaign-groups` lists the groups):
-
-   ```
-   pipette-mgmt db backfill-rerun-results <group_id>...
-   ```
-
-   The command reads pipette-duckdb, so its config needs a `[duckdb]` section;
-   without one it exits naming it. It prints the filings it read and the rows it
-   recorded. A run that fails can run again: a second run records only the
-   rows still missing.
-
-### 3.7. Stop the writes to `plan_jobs`
-
-The table `plan_job_spans` records plan membership
-([storage.md §4.7](storage.md#47-the-plan-job-spans)). This release stops the
-writes to `plan_jobs` and removes the span backfill command. The release has no
-migration. The `plan_jobs` table stays in the schema until a later release
-drops it.
-
-Before the deploy:
-
-- Confirm that the `pipette-mgmt` service reads spans in production and that
-  no read fails.
-- Confirm that the pipette-duckdb reader reads `plan_job_rows` in production.
-  Revoke `SELECT ON public.plan_jobs` from the pipette-duckdb reader role, then
-  run one pipette-duckdb refresh. The refresh must succeed and publish the
-  plans. If it fails, the reader still reads `plan_jobs`: grant the privilege
-  again and do not deploy.
-- Run `db backfill-plan-job-spans --dry-run` with the deployed release. The
-  command must exit 0 and report no lineage that differs. If the command fails
-  or does not run, do not deploy. This run is the last valid comparison with
-  `plan_jobs`.
-
-Deploy the release. Wait until no task of the previous build runs. During a
-rolling deploy, old tasks can still write `plan_jobs`. Confirm that a new
-campaign revision reads back correctly. Then run this query for it:
-
-```sql
-SELECT count(*) FROM plan_jobs WHERE plan_id = '<new-plan-id>';
-```
-
-The count must be 0. After the next refresh of pipette-duckdb, confirm that it
-publishes the new plan.
-
-After this deploy, do not run the span backfill command from an older release.
-The `plan_jobs` rows do not follow the plans, so the command would replace the
-correct spans with stale data. After this deploy, the spans have no second
-record to compare with. The `put_plan` tests are the only check of the span
-writes.
-
-To roll back, deploy the release that added migration `0043`. That release
-reads spans and writes both tables. No database step is necessary. The
-rollback release writes the `plan_jobs` rows of each plan that it writes. The
-other `plan_jobs` rows stay stale, and nothing reads them.
-
-- Do not roll back to a build that reads `plan_jobs`.
-- Do not run the span backfill command after a rollback.
-- Do not move the schema below migration `0042`. Its down script drops
-  `plan_job_spans`, which is the only record of plan membership.
-
-The down script of migration `0043` drops the `plan_job_rows` view and its
-grant. Each time `0043` runs again, grant `SELECT ON public.plan_job_rows`
-again to the role pipette-duckdb reads the database with.
-
-The release of [§3.8](#38-drop-plan_jobs) drops `plan_jobs`.
-
-### 3.8. Drop `plan_jobs`
-
-This release adds migration `0044`, which drops the table `plan_jobs`. The
-table `plan_job_spans` records plan membership
-([storage.md §4.7](storage.md#47-the-plan-job-spans)).
-
-Before the migration:
-
-- Confirm that each active task uses the release of [§3.7](#37-stop-the-writes-to-plan_jobs)
-  or a later release. A task of an older build writes `plan_jobs`, and that write
-  fails after the drop.
-- Confirm that a rollback to a build before the release of §3.7 is not
-  necessary.
-
-To deploy the release:
-
-1. Run `db migrate`. The active tasks do not use the table.
-2. Deploy the release.
-3. Record the sizes in PIP-900. Compare them with the 1,291 MB and 2,471,703
-   rows of `plan_jobs` on 2026-11-16:
-
-   ```sql
-   SELECT pg_size_pretty(pg_database_size(current_database())) AS database,
-          pg_size_pretty(pg_total_relation_size('plan_job_spans')) AS spans,
-          (SELECT count(*) FROM plan_job_spans) AS span_rows;
-   ```
-
-To roll back:
-
-- To the release of §3.7, deploy it. Its schema check accepts a newer schema,
-  and it does not use `plan_jobs`.
-- To the release that added migration `0043`, first run `db migrate --to 43`
-  with this release. The command creates `plan_jobs` again and fills it from
-  `plan_job_rows`. The fill can take minutes. Deploy only after the command
-  ends. The rules of §3.7 for that release then apply.
-- Do not roll back to a build that reads `plan_jobs`.
+1. Run `pipette-mgmt db migrate` with this release to apply migrations through
+   `0055`.
+2. Deploy this release to every queue writer, including HTTP servers,
+   `queue-maintenance` jobs, and any other jobs or commands that write to the
+   queue.
+3. Confirm that each queue writer uses a release that enforces the session
+   rules. Confirm that no older queue writer process runs.
+4. After the checks in step 3 pass, set `session_max_duration_secs` to the
+   maximum session duration in seconds, from 1 to 16,777,216. Restart the
+   HTTP servers to enable session filing.
 
 ## 4. Reprocessing
 
@@ -728,7 +590,7 @@ storage locks. Everything else comes from the TOML config. Set
 
 A deployment keeps its records (plans, campaigns, identities, vault records)
 and the job queue on PostgreSQL through `[database]`
-([design/sql-record-store.md](design/sql-record-store.md)); run `db migrate`
+([storage.md §1.1](storage.md#11-where-records-live)); run `db migrate`
 before a binary that needs a newer schema
 ([cli.md](cli.md#pipette-mgmt-db-migrate---to-version---dry-run-and-db-check)).
 The examples below show `[database]` and the object-store sections, which keep
@@ -846,7 +708,7 @@ With it on against a **versioned** bucket, add a lifecycle rule on
 `<prefix>/probe/` expiring noncurrent versions and expired delete markers.
 `DeleteObject` there only writes a marker, so the probe's own objects accumulate,
 a few per run of every locked command, unread by anything. See
-[storage.md §8](storage.md#storage-and-auth_storage-require-conditional-put).
+[storage.md §6](storage.md#storage-and-auth_storage-require-conditional-put).
 
 #### The vault prefix
 
@@ -897,37 +759,9 @@ R2 is S3-compatible. Set `region = "auto"` and point `endpoint` at the
 account-scoped R2 URL. Generate an R2 API token (Account → R2 → Manage R2 API
 Tokens) and pass it as the AWS keys.
 
-`config.toml`:
-
-```toml
-evals_server_url = "http://evals:8080"
-listen_addr = "0.0.0.0:3000"
-authorities = ["mgmt.example"]  # the hosts clients reach serve by (§5.6)
-
-[storage]
-backend = "s3"
-bucket = "pipette-data"
-prefix = "v1/"
-region = "auto"
-endpoint = "https://<account_id>.r2.cloudflarestorage.com"
-
-[auth_storage]
-backend = "s3"
-bucket = "pipette-auth"
-region = "auto"
-endpoint = "https://<account_id>.r2.cloudflarestorage.com"
-
-[database]
-```
-
-```bash
-docker run -d --name pipette-mgmt \
-  -p 3000:3000 \
-  -v "$(pwd)/config.toml:/etc/pipette-mgmt/config.toml:ro" \
-  -e AWS_ACCESS_KEY_ID="<r2_access_key_id>" \
-  -e AWS_SECRET_ACCESS_KEY="<r2_secret_access_key>" \
-  liquidai/pipette-mgmt:<version>
-```
+Use the §5.2 `config.toml` and `docker run` with `region = "auto"` and
+`endpoint = "https://<account_id>.r2.cloudflarestorage.com"` in every `s3`
+section, and no `AWS_REGION`.
 
 R2 ignores `region` content but the AWS sigv4 signer requires *some* value;
 `"auto"` is the conventional choice.
@@ -937,39 +771,9 @@ R2 ignores `region` content but the AWS sigv4 signer requires *some* value;
 Point `endpoint` at the MinIO URL. HTTP endpoints are accepted because the
 S3 client enables `allow_http` whenever `endpoint` is set in the TOML.
 
-`config.toml`:
-
-```toml
-evals_server_url = "http://evals:8080"
-listen_addr = "0.0.0.0:3000"
-authorities = ["mgmt.example"]  # the hosts clients reach serve by (§5.6)
-
-[storage]
-backend = "s3"
-bucket = "pipette-data"
-prefix = "v1/"
-region = "us-east-1"
-endpoint = "http://minio:9000"
-
-[auth_storage]
-backend = "s3"
-bucket = "pipette-auth"
-region = "us-east-1"
-endpoint = "http://minio:9000"
-
-[database]
-```
-
-```bash
-docker run -d --name pipette-mgmt \
-  --network minio_net \
-  -p 3000:3000 \
-  -v "$(pwd)/config.toml:/etc/pipette-mgmt/config.toml:ro" \
-  -e AWS_ACCESS_KEY_ID="<minio_access_key>" \
-  -e AWS_SECRET_ACCESS_KEY="<minio_secret_key>" \
-  -e AWS_REGION=us-east-1 \
-  liquidai/pipette-mgmt:<version>
-```
+Use the §5.2 `config.toml` and `docker run` with
+`endpoint = "http://minio:9000"` in every `s3` section, and run the container
+on MinIO's Docker network.
 
 Both buckets must exist before startup (`mc mb local/pipette-data`,
 `mc mb local/pipette-auth`). MinIO doesn't enforce a real region but the
@@ -1108,17 +912,11 @@ files no plan. Thus:
   ([§5.2, "The vault prefix"](#the-vault-prefix)). A stopped import leaves an
   open upload.
 
-Each ingest that downloads a model holds one permit. Set the number with
-`hf_import_max_concurrent` (default 2). Each import streams one file at a time,
-and an S3 upload buffers about 190 MiB of parts. The import stores each file
-under `vault_blob_limit_bytes`.
-
-Each request to HuggingFace holds a request permit. Set the number with
-`hf_max_concurrent_requests` (default 8). The number must be greater than
-`hf_import_max_concurrent`. A request waits for a permit when every permit is
-held. The process then logs `hf request waited for a permit`. The process logs
-`hf request rate-limited by hub` when HuggingFace answers `429`. The ingest
-then answers `429`.
+`hf_import_max_concurrent` and `hf_max_concurrent_requests` bound the imports
+and the requests to HuggingFace (`config.rs`). The import stores each file
+under `vault_blob_limit_bytes`. A request that waits for a permit logs
+`hf request waited for a permit`, and a `429` from HuggingFace logs
+`hf request rate-limited by hub`; the ingest then answers `429`.
 
 An import logs `hf import started`, `hf import stored record` and
 `hf import reused record`, with the owner and the HuggingFace reference. It
@@ -1198,39 +996,11 @@ domain = "example.test"
 org = "acme"
 ```
 
-- `publishable_key` and `public_key` (the **PEM public key**) are both on the
-  Clerk dashboard's API keys page. Tokens are verified against the key offline,
-  so the server holds no Clerk secret; update it if Clerk rotates the key.
-- `authorized_parties` lists the origins the console is served from, as a
-  browser sends them in `Origin`. The sign-in page offers Clerk only at these
-  hosts; at any other name the server answers to, it offers keys alone.
-- `jwt_template` names the template from step 1, `pipette-mgmt` when unset.
-  The sign-in page asks Clerk for it, and a token's `aud` must be that name, so
-  a token another app on a shared instance asks for signs nobody in here. A
-  name Clerk has no template for fails every Clerk sign-in, so create the
-  template first.
-- `allowed_domains`, when set, limits Clerk sign-in to addresses at those
-  domains, matched exactly: `example.test` admits neither `sub.example.test` nor
-  `evilexample.test`. Any other address is refused `403` before its account is
-  looked up, so an account an operator made for it still signs in only with its
-  key. Set it whenever the Clerk instance is shared with apps that admit outside
-  users, since Clerk then verifies addresses this deployment should not trust. A
-  provision rule must name an allowed domain, or the server does not start.
-  Without the key, any verified address may sign in.
-- A `[[clerk.provision]]` rule gives an address at `domain` that no account
-  holds an active account on its first sign-in: a member of `org`, holding the
-  `org_member` group, as `users create --org-member` and `users set-org` would. The
-  organization must exist and not be disabled. Without a rule, an address at a
-  domain `allowed_domains` lists gets an account on its first sign-in too, in a
-  new organization of its own, named as the sign-in asks or `<email>'s personal org`, which it administers
-  (`org_admin`). With `allowed_domains` unset, an address with no rule signs in
-  only to an account an operator created for it, so sign-up stays closed to
-  addresses nobody listed.
-
-A rule trusts Clerk with the domain: whoever Clerk verifies an address at it for
-gets an account. **Offboard with `users disable`, not `delete`.** A disabled
-account's sign-ins and keys are all refused, while a deleted one at a
-provisioned domain is created afresh on the next sign-in.
+Each key is described on `ClerkConfig` in `config.rs`. A `jwt_template` that
+Clerk has no template for fails every Clerk sign-in, so create the template
+first. Set `allowed_domains` whenever the Clerk instance is shared with apps
+that admit outside users, since Clerk then verifies addresses this deployment
+should not trust.
 
 When a Clerk sign-in fails, the log shows why. A `checking a Clerk token's
 claims` line at `info` carries what the template rendered (`aud`, `azp`, `iss`,

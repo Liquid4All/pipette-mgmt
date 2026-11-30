@@ -12,7 +12,8 @@ its current label, and gives the new label:
 {"format": "gguf", "from": "f16_q4_0", "to": "q4_0"}
 ```
 
-A label has the characters `[a-z0-9_]`. No other member of the entry with the
+A label matches `[a-z0-9_]+(@[a-z0-9_]+)?`: one `@` can name the source of
+the quantization, as in `q4_k_m@unsloth`. No other member of the entry with the
 same format can hold the new label. The old label is free at once, so a member
 that the entry gets later can take it.
 
@@ -29,6 +30,5 @@ The response is the updated entry view with its complete `members` list.
 |--------|------|
 | 200 | The API changed the label |
 | 400 | The body is invalid, a label fails the label grammar, or the entry holds runtimes |
-| 403 | The caller lacks catalog edit permission |
 | 404 | The entry or matching member does not exist |
 | 409 | The entry is tombstoned, the new label equals the old label, or a member with the same format holds the new label |

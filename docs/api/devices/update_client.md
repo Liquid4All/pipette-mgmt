@@ -7,11 +7,8 @@ The server returns `400` if the request sets no field.
 **not** the ownership relation of
 [`PUT /api/v1/clients/{client_id}/owner`](set_client_owner.md). `status`, `public_key` and
 `registered_at` are not here: the first has its own verbs, the other two are the
-identity.
-
-`name` is the operator's name for the device. The device cannot set it, and
-its own `PATCH /clients/me` keeps it. The server trims the value. A blank value
-clears the name. If `name` is absent or `null`, the name does not change.
+identity. The device cannot set `name`, and its own `PATCH /clients/me` keeps
+it.
 
 Responds `200` with the record plus `changed`. A field set to the value it
 already held is **not** a change, so `changed: false` means the device already

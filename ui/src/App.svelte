@@ -44,6 +44,8 @@
   import ServerModelParams from "./routes/ServerModelParams.svelte";
   import ServerAudit from "./routes/ServerAudit.svelte";
   import ServerUsers from "./routes/ServerUsers.svelte";
+  import Session from "./routes/Session.svelte";
+  import SessionHistory from "./routes/SessionHistory.svelte";
   import SignIn from "./routes/SignIn.svelte";
   import User from "./routes/User.svelte";
   import UserNew from "./routes/UserNew.svelte";
@@ -76,6 +78,8 @@
     clients: { component: Fleet, title: "Fleet" },
     client: { component: Client, title: "Client" },
     "org-devices": { component: OrgDevices, title: "Devices" },
+    session: { component: Session, title: "Session" },
+    "session-history": { component: SessionHistory, title: "Session history" },
     users: { component: Users, title: "Users" },
     "user-new": { component: UserNew, title: "New account" },
     user: { component: User, title: "Account" },

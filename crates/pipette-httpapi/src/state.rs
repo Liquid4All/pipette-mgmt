@@ -107,7 +107,7 @@ pub struct AppState {
     pub eval_packages: Arc<dyn EvalPackageStore>,
     /// `vault/` records and the `vault-resources/` blobs beside them: the
     /// private artifacts mgmt serves to one principal
-    /// (`docs/design/vault-resources.md`).
+    /// (`docs/vault.md`).
     pub vault_store: Arc<dyn VaultStore>,
     /// One permit per `PUT /api/v1/vault/blobs` in flight: [`VAULT_UPLOADS_MAX`].
     pub vault_uploads: Arc<tokio::sync::Semaphore>,
@@ -150,7 +150,7 @@ impl AppState {
             stores.catalog,
             catalog,
             std::time::Duration::from_secs(config.catalog_ttl_secs),
-        ));
+        )?);
         let results_db = config
             .duckdb
             .clone()

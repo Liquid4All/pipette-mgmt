@@ -15,4 +15,3 @@ stays, marked `expired`, until `clients preauth prune` reaps it.
 
 | Status | When |
 |--------|------|
-| 403 | The caller does not hold `manage_clients` |

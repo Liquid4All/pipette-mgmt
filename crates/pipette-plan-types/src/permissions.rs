@@ -45,12 +45,12 @@ pub enum UserPermission {
     CancelPlans,
     /// Cancel every plan.
     CancelAnyPlans,
-    /// Read the fleet the caller's plans can reach.
+    /// Read the devices that the caller's plans can use.
+    /// Read the devices that the caller's organization owns.
     ReadClients,
     /// Read the whole fleet.
     ReadAnyClients,
-    /// Read the caller's organization: its accounts, what each holds, and
-    /// which devices belong where.
+    /// Read the caller's organization: its accounts and what each holds.
     ReadOrgs,
     /// Read every organization and account.
     ReadAnyOrgs,
@@ -68,6 +68,12 @@ pub enum UserPermission {
     EditCatalog,
     /// Create and change descriptor catalog entries in every organization.
     EditAnyCatalog,
+    /// Open a session on a device that the caller's organization owns.
+    OpenSessions,
+    /// Open a session on every device.
+    OpenAnySessions,
+    /// Cancel every session, whoever opened it.
+    CancelAnySessions,
 }
 
 impl UserPermission {
@@ -90,11 +96,14 @@ impl UserPermission {
             Self::ManageClients => &[Self::ReadClients],
             Self::ManageAnyClients => &[Self::ManageClients],
             Self::EditAnyCatalog => &[Self::EditCatalog],
+            Self::OpenAnySessions => &[Self::OpenSessions],
             Self::ReadPlans
             | Self::CancelPlans
             | Self::ReadClients
             | Self::ReadOrgs
-            | Self::EditCatalog => &[],
+            | Self::EditCatalog
+            | Self::OpenSessions
+            | Self::CancelAnySessions => &[],
         }
     }
 
@@ -125,7 +134,9 @@ impl UserPermission {
             | Self::ReadAnyOrgs
             | Self::ManageAnyOrgs
             | Self::ManageAnyClients
-            | Self::EditAnyCatalog => true,
+            | Self::EditAnyCatalog
+            | Self::OpenAnySessions
+            | Self::CancelAnySessions => true,
             Self::SubmitPlans
             | Self::ReadPlans
             | Self::CancelPlans
@@ -133,12 +144,14 @@ impl UserPermission {
             | Self::ReadOrgs
             | Self::ManageOrgs
             | Self::ManageClients
-            | Self::EditCatalog => false,
+            | Self::EditCatalog
+            | Self::OpenSessions => false,
         }
     }
 
-    /// Whether this administers accounts or devices, or reaches past the
-    /// holder's organization: the names a service account never holds.
+    /// Returns true if the permission administers accounts or devices, applies
+    /// outside the holder's organization, or opens a session. A session is a
+    /// person's login on a device. Service accounts cannot hold these permissions.
     pub fn is_admin(self) -> bool {
         match self {
             Self::ManageOrgs
@@ -150,7 +163,10 @@ impl UserPermission {
             | Self::ReadAnyOrgs
             | Self::ManageAnyOrgs
             | Self::ManageAnyClients
-            | Self::EditAnyCatalog => true,
+            | Self::EditAnyCatalog
+            | Self::OpenSessions
+            | Self::OpenAnySessions
+            | Self::CancelAnySessions => true,
             Self::SubmitPlans
             | Self::ReadPlans
             | Self::CancelPlans
@@ -187,6 +203,8 @@ pub enum ClientPermission {
     SubmitResults,
     /// Claim, heartbeat, and reclaim queued jobs, and report a claimed job.
     PerformWork,
+    /// Accept session jobs. This permission is independent of `perform_work`.
+    HostSessions,
 }
 
 /// The name of a permission as it appears in storage and on the wire, such as

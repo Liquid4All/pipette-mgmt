@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   ApiError, STREAM_CUT, addOrgDescriptorMember, catalogEntries, catalogEntry, changeOrgDescriptorEntryState,
   createCampaign, createModelParams, deleteModelParams, deviceCatalog, jobPlans, onUnauthorized, orgDescriptorEntries, orgs,
-  relabelOrgDescriptorMember, renameOrgDescriptorEntry, revokeUserKey, updateModelParams,
+  relabelOrgDescriptorMember, renameOrgDescriptorEntry, revokeUserKey, sessionHistory, updateModelParams,
   type IngestProgress, type Signer,
 } from "../src/lib/api";
 import { generateKey } from "../src/lib/keys";
@@ -14,6 +14,25 @@ afterEach(() => {
 
 const answering = (status: number) =>
   vi.fn(async () => new Response(JSON.stringify({ error: "refused" }), { status }));
+
+test("session history sends both filters and the cursor on one signed read", async () => {
+  const key = await generateKey();
+  const signer: Signer = { key_id: key.key_id, privateKey: key.privateKey, user_id: "user_x" };
+  const page = { items: [], next_cursor: null, unreadable: 0 };
+  const fetched = vi.fn(async (_path: string, _init: RequestInit) =>
+    new Response(JSON.stringify(page), { status: 200 }));
+  vi.stubGlobal("fetch", fetched);
+
+  await expect(sessionHistory(signer, "user_id=user_x&client_id=ev1_a&cursor=event_1")).resolves.toEqual(page);
+  expect(fetched).toHaveBeenCalledExactlyOnceWith(
+    "/api/v1/sessions?user_id=user_x&client_id=ev1_a&cursor=event_1",
+    expect.objectContaining({ method: "GET" }),
+  );
+  expect(new Headers(fetched.mock.calls[0]?.[1].headers).get("Signature")).toBeTruthy();
+
+  await sessionHistory(signer, "");
+  expect(fetched).toHaveBeenLastCalledWith("/api/v1/sessions", expect.objectContaining({ method: "GET" }));
+});
 
 describe("the organization listing", () => {
   test("leaves the counts out only when asked", async () => {

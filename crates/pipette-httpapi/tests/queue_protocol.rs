@@ -19,12 +19,12 @@ use tower::ServiceExt;
 use pipette_core::denial::DenialRecord;
 use pipette_core::todo_filename::Lease;
 use pipette_httpapi::state::AppState;
-use pipette_plan_types::{ClientId, DeviceProfile, ExpiresAt, JobId};
+use pipette_plan_types::{ClientId, ClientPermission, DeviceProfile, ExpiresAt, JobId};
 use pipette_store::{ClaimAffinity, ClaimOutcome, ClaimResult};
 use pipette_web_testkit::{
-    approved_client, approved_queue_client, auth_headers, authed_post, authed_put_empty, body_json,
-    commit_job, job, make_state, raw_request, register_and_approve, register_pending,
-    set_matching_input, setup_benchmarks, test_app,
+    approved_client, approved_queue_client, auth_headers, authed_patch, authed_post,
+    authed_put_empty, body_json, commit_job, grant, job, make_state, raw_request,
+    register_and_approve, register_pending, run_qm, set_matching_input, setup_benchmarks, test_app,
 };
 
 async fn seed_avail(state: &AppState, job_id: &str, body: &Value) -> anyhow::Result<JobId> {
@@ -2040,7 +2040,7 @@ async fn report(
     let answered = body_json(resp).await?;
     assert_eq!(
         answered.pointer("/results/0/job_id"),
-        Some(&json!("job-p256")),
+        Some(failure.get("job_id").context("the failure names a job")?),
         "{answered}"
     );
     Ok(())
@@ -2173,5 +2173,250 @@ fn test_a_fault_failing_the_larger_runs_keeps_the_report(
         .with_context(|| format!("no warning in the log:\n{logs}"))?;
     assert!(line.contains("WARN"), "{line}");
     assert!(line.contains("job_id=job-p256"), "{line}");
+    Ok(())
+}
+
+// ── sessions ──────────────────────────────────────────────────
+
+/// A session job of one hour, with the envelope of [`job_body`].
+fn session_body(job_id: &str) -> Value {
+    json!({
+        "job_id": job_id,
+        "time_window": "PT99M",
+        "spec": {"benchmark": "session", "max_duration": 3600},
+    })
+}
+
+/// The benchmark has the sooner deadline, so only the session tier puts the
+/// session first. A device that loses `host_sessions` gets the benchmark.
+#[rstest]
+#[case::session_host(true, "session-1")]
+#[case::revoked_host_sessions(false, "benchmark-1")]
+#[tokio::test]
+async fn test_claim_gives_a_session_host_the_session_first(
+    #[case] hosts_sessions: bool,
+    #[case] expected: &str,
+) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (state, key, client_id) = approved_client(dir.path()).await?;
+    grant(
+        &state,
+        &client_id,
+        &[
+            ClientPermission::PerformWork,
+            ClientPermission::HostSessions,
+        ],
+    )
+    .await?;
+    let soon = ExpiresAt::At(Timestamp::now() + jiff::SignedDuration::from_hours(1));
+    seed_eligible(&state, &client_id, "benchmark-1", soon).await?;
+    seed_eligible_body(
+        &state,
+        &client_id,
+        "session-1",
+        ExpiresAt::Never,
+        &session_body("session-1"),
+    )
+    .await?;
+    if !hosts_sessions {
+        grant(&state, &client_id, &[ClientPermission::PerformWork]).await?;
+    }
+
+    let resp = authed_post(&state, &key, &client_id, "/plans/claim", &json!({})).await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await?["job_id"], expected);
+    Ok(())
+}
+
+/// Both renewal routes enforce the ordinary expiry and the session hard limit.
+#[rstest]
+#[case::live(30, false, StatusCode::OK)]
+#[case::past_hard_limit(30, true, StatusCode::CONFLICT)]
+#[case::expired(-30, false, StatusCode::NOT_FOUND)]
+#[case::expired_and_past_hard_limit(-30, true, StatusCode::NOT_FOUND)]
+#[tokio::test]
+async fn test_session_renewal_obeys_expiry_and_hard_limit(
+    #[values(
+        (Method::PUT, "/plans/session-1/heartbeat"),
+        (Method::POST, "/plans/session-1/reclaim")
+    )]
+    route: (Method, &str),
+    #[case] remaining_secs: i64,
+    #[case] past_limit: bool,
+    #[case] expected: StatusCode,
+) -> anyhow::Result<()> {
+    let (method, path) = route;
+    let dir = tempfile::tempdir()?;
+    let Some((queue, key, client_id)) = approved_queue_client(dir.path()).await? else {
+        return Ok(());
+    };
+    let state = &queue.state;
+    let job = job("session-1")?;
+    seed_leased_body(
+        state,
+        &job,
+        ExpiresAt::Never,
+        &client_id,
+        Timestamp::now() + jiff::SignedDuration::from_secs(remaining_secs),
+        &session_body("session-1"),
+    )
+    .await?;
+    if past_limit {
+        queue
+            .execute_sql(
+                "UPDATE queue_jobs SET leased_at = leased_at - interval '61 minutes' \
+                 WHERE job_id = 'session-1'",
+            )
+            .await?;
+    }
+    let before = lease_expiry(state, &job, &client_id).await?;
+
+    let resp = renewal(state, &key, &client_id, &method, path).await?;
+    assert_eq!(resp.status(), expected);
+    if expected == StatusCode::OK {
+        assert!(lease_expiry(state, &job, &client_id).await? > before);
+    } else {
+        assert_eq!(lease_expiry(state, &job, &client_id).await?, before);
+    }
+    Ok(())
+}
+
+#[rstest]
+#[case::reserved(false)]
+#[case::delivered(true)]
+#[tokio::test]
+async fn test_profile_change_retires_only_delivered_sessions(
+    #[case] delivered: bool,
+) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let Some((queue, key, client)) = approved_queue_client(dir.path()).await? else {
+        return Ok(());
+    };
+    let state = &queue.state;
+    grant(
+        state,
+        &client,
+        &[
+            ClientPermission::PerformWork,
+            ClientPermission::HostSessions,
+        ],
+    )
+    .await?;
+    let mut body = session_body("session-1");
+    body["clients"] = json!([client]);
+    let job = seed_eligible_body(state, &client, "session-1", ExpiresAt::Never, &body).await?;
+
+    let todo = state.todo_store.as_ref();
+    let reservation = if delivered {
+        let response = authed_post(state, &key, &client, "/plans/claim", &json!({})).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        None
+    } else {
+        let now = Timestamp::now();
+        let outcome = todo
+            .claim_for_client(&client, future_expiry(), 3, &[], None, None, now)
+            .await?;
+        let ClaimOutcome::Granted {
+            lease,
+            session: true,
+            ..
+        } = outcome
+        else {
+            anyhow::bail!("expected a session reservation, got {outcome:?}");
+        };
+        Some((lease, now))
+    };
+
+    let response = authed_patch(
+        state,
+        &key,
+        &client,
+        "/clients/me",
+        &json!({"device_form_factor": "laptop"}),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    if let Some((lease, started_at)) = reservation {
+        assert!(!todo.confirm_session_grant(&lease, started_at).await?);
+        assert!(todo.get_avail_by_job(&job).await?.is_some());
+    } else {
+        assert!(lease_expiry(state, &job, &client).await? <= Timestamp::now());
+        assert!(todo.get_avail_by_job(&job).await?.is_none());
+    }
+
+    run_qm(state).await?;
+    let record = state.submission_store.get_submission(&job).await?;
+    if delivered {
+        assert_eq!(
+            record.context("session should retire")?.body["failure_source"],
+            "lease_lost"
+        );
+        assert!(todo.get_avail_by_job(&job).await?.is_none());
+    } else {
+        assert!(
+            record.is_none(),
+            "maintenance recorded a rolled-back session"
+        );
+        assert!(todo.get_avail_by_job(&job).await?.is_some());
+    }
+    assert!(todo.leases_for_client(&client).await?.is_empty());
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_a_retriable_session_failure_records_the_workers_final_failure(
+    #[values("/benchmarks", "/benchmarks/batch")] route: &str,
+) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let Some((queue, key, client)) = approved_queue_client(dir.path()).await? else {
+        return Ok(());
+    };
+    let state = &queue.state;
+    grant(
+        state,
+        &client,
+        &[
+            ClientPermission::PerformWork,
+            ClientPermission::HostSessions,
+        ],
+    )
+    .await?;
+    let job = seed_eligible_body(
+        state,
+        &client,
+        "session-1",
+        ExpiresAt::Never,
+        &session_body("session-1"),
+    )
+    .await?;
+    let response = authed_post(state, &key, &client, "/plans/claim", &json!({})).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let failure = json!({
+        "message_type": "failure",
+        "job_id": job,
+        "benchmark_id": "session",
+        "failure_reason": "the worker stopped",
+        "retriable": true
+    });
+    report(state, &key, &client, route, &failure).await?;
+    let record = state
+        .submission_store
+        .get_submission(&job)
+        .await?
+        .context("final worker failure")?;
+    assert_eq!(record.body["message_type"], "failure");
+    assert_eq!(record.body["failure_reason"], "the worker stopped");
+    assert_eq!(record.body["retriable"], false);
+    assert!(state.todo_store.get_avail_by_job(&job).await?.is_none());
+    assert!(
+        state
+            .todo_store
+            .leases_for_client(&client)
+            .await?
+            .is_empty()
+    );
+    assert!(state.todo_store.get_denied(&job, &client).await?.is_none());
     Ok(())
 }

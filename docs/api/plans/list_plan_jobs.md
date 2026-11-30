@@ -100,7 +100,7 @@ finds these values again:
 `jobs[].planned_runtime_sha256` is the digest of the job's planned runtime. It
 equals the digest that the scorer stores for a row that reports the same
 runtime, and it leaves out a vault `custom_label`
-([storage.md](../../storage.md#model_descriptor--runtime_descriptor)). A row's
+([warehouse.md](../../warehouse.md#model_descriptor--runtime_descriptor)). A row's
 `runtime_descriptor_sha256` is the stored digest of the runtime that the row
 reports. Both digests are keys of `descriptor_names`.
 
@@ -117,7 +117,7 @@ rows of a vault run, but not on its planned cell.
 | `rerun_campaign_id` | string | The campaign this plan heads, when the caller may re-run, mark and recalculate its jobs there ([`POST /api/v1/campaigns/{campaign_id}/rerun`](../campaigns/rerun_jobs.md)): it may file into the campaign and holds what a revision needs, over a plan with content digests. Absent otherwise, as on every plan the campaign no longer runs |
 | `may_cancel`, `cancel_permission` | | The grant cancelling this plan takes from the caller ([permissions](cancel_plan.md#permissions)), and whether it holds it. A `complete` or `cancelled` plan takes no cancel either way |
 | `document_state` | string | What the store holds of the plan's document ([`GET /api/v1/plans/{plan_id}/document`](get_plan_document.md)). Below the full tier, `present` says only that the plan names one |
-| `descriptor_names` | object | The catalog names of the runtime and model digests that the page shows, as the reader sees them ([the descriptor catalog](../descriptor-catalog.md)). Each digest is a key. `display` is the member selector that a row shows, for example `llamacpp-v0.7.0::linux-cuda-12-8` or `AcmeLM-VL-3B::gguf::q4_0`. `name` is the entry's name in `display`: bare, `global/<name>`, or `<org-slug>/<name>`. `synonyms` holds the selectors of the other names, in rank order. A digest with no name that the reader can read has no key. Absent without a `[database]`, and when no digest has a name |
+| `descriptor_names` | object | The catalog names of the runtime and model digests that the page shows, as the reader sees them ([the descriptor catalog](../descriptor-catalog.md)). Each digest is a key. `display` is the member selector that a row shows, for example `llamacpp-v0.7.0::linux-cuda-12-8` or `AcmeLM-VL-3B::gguf::q4_0`. `name` is the entry's name in `display`: bare, `global/<name>`, or `<org-slug>/<name>`. `synonyms` holds the selectors of the other names, in rank order. A digest with no name that the reader can read has no key. Absent when no digest has a name |
 | `names` | object | At the full tier, each device the page names, as a lease holder or on a run's rows, `client_id` to its name, the `user@host` word of its details or else the details whole. A device whose record is gone is left out. At either tier, each vault resource a job's `planned` model or runtime names, `resource_id` to its record's `name`, for a reader whose vault reach admits the record ([vault: who may do what](../vault.md#who-may-do-what)); a reader outside it gets the descriptor alone, which says the same name where its source carries a `custom_label`. Absent when it would name nothing below the full tier |
 
 ## Statuses
@@ -126,5 +126,3 @@ rows of a vault run, but not on its planned cell.
 |--------|------|
 | 200 | The page of jobs; with `results=true`, [the plan page's body](#the-plan-pages-body) |
 | 400 | `plan_id` in the path contains characters outside `[A-Za-z0-9-]`; a `limit` or `offset` that is not a non-negative integer; or a `results` or `all` that is not a boolean |
-| 401 | Missing or invalid auth headers, or an `X-Client-Id` that is not a `user_…` |
-| 403 | Caller holds neither `read_plans` nor `read_any_plans` |

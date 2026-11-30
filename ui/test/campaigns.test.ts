@@ -69,7 +69,7 @@ describe("the campaign listings", () => {
   test("a campaign's page sits under its owner's listing, in its section", () => {
     const known = [{ org_id: "org_acme", slug: "acme" }];
     const trail = (owner: Parameters<typeof ownerBranch>[0]) =>
-      underTrail(ownerBranch(owner, known, CAMPAIGN_PAGES), "Campaigns");
+      underTrail(ownerBranch(owner, known, CAMPAIGN_PAGES, true), "Campaigns");
     expect(trail({ type: "org", org_id: "org_acme" }))
       .toEqual([...[{ label: "Organizations", href: "/app/orgs" }, { label: "acme", href: "/app/orgs/acme" }], { label: "Campaigns", href: "/app/orgs/acme/campaigns" }]);
     expect(trail({ type: "org", org_id: "org_rival" })).toEqual([{ label: "Campaigns", href: "/app/campaigns" }]);
@@ -87,7 +87,7 @@ describe("the campaign listings", () => {
                                { label: "Campaigns", href: "/app/orgs/acme/campaigns" }, atCampaign]],
     ];
     for (const [campaign, read, trail] of cases) {
-      expect(planTrail("plan_1", campaign, read, known)).toEqual(trail);
+      expect(planTrail("plan_1", campaign, read, known, true)).toEqual(trail);
     }
   });
 

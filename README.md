@@ -49,47 +49,32 @@ and scheduling.
 
 ## Documentation
 
-Contracts, after [architecture.md](docs/architecture.md) (system design) and
-[topology.md](docs/topology.md) (who exists, owns and may do what):
+Start with [architecture.md](docs/architecture.md) (the processes) and
+[topology.md](docs/topology.md) (who exists, owns and may do what).
+[CONTRIBUTING.md §4](CONTRIBUTING.md#4-where-documentation-lives) says what each
+kind of document holds.
 
-- [httpapi.md](docs/httpapi.md): the device protocol and every route; the
-  OpenAPI document is served at `GET /api/v1/openapi.json`, and rendered as
-  the API reference at `/docs/`
-- [authentication.md](docs/authentication.md): identity, request signing, sign-in, permissions
-- [plan-ingestion.md](docs/plan-ingestion.md): plan expansion, ingestion rules and capability matching
-- [queue.md](docs/queue.md): the job queue and its claim protocol
-- [storage.md](docs/storage.md): object-store layout, records, submissions and the warehouse
-- [benchmarks.md](docs/benchmarks.md): the benchmarks, their payloads and how to read the results
-- [scoring-service.md](docs/scoring-service.md): the scoring service contract
-- [client-integration.md](docs/client-integration.md): what a client implements
+| Topic | Home | Also |
+|---|---|---|
+| `/api/v1` routes | [docs/api/](docs/api/), compiled into the OpenAPI document (`GET /api/v1/openapi.json`, rendered at `/docs/`, or `pipette-mgmt openapi --site`) | |
+| Device protocol | [httpapi.md](docs/httpapi.md): what every route shares and the device routes | [client-integration.md](docs/client-integration.md): what a client implements |
+| Identity, signing, permissions | [authentication.md](docs/authentication.md) | |
+| Plans | [plan-ingestion.md](docs/plan-ingestion.md): expansion, ingestion rules, capability matching | |
+| Job queue and claims | [queue.md](docs/queue.md) | |
+| Records and object-store layout | [storage.md](docs/storage.md) | |
+| Results warehouse | [warehouse.md](docs/warehouse.md) | [adding-a-metric.md](docs/adding-a-metric.md): a new measured field and its metric |
+| Benchmarks and their payloads | [benchmarks.md](docs/benchmarks.md) | eval methodology in [docs/methodology/](docs/methodology/) |
+| Private artifacts | [vault.md](docs/vault.md) | |
+| Descriptor names | [descriptor-catalog.md](docs/descriptor-catalog.md) | |
+| Corpora for clients | [dataset-delivery.md](docs/dataset-delivery.md) | |
+| Scoring | [scoring-service.md](docs/scoring-service.md) | |
+| Commands | [cli.md](docs/cli.md) | config keys in [config.rs](crates/pipette-core/src/config.rs) |
+| Deployment, scheduling, runbooks, rollback | [operations.md](docs/operations.md) | |
+| Building, testing, CI | [development.md](docs/development.md) | [ci/README.md](ci/README.md) for the checks |
+| The console | [ui/README.md](ui/README.md) | |
+| License notices | [third-party-attribution.md](docs/third-party-attribution.md) | |
 
-Running and changing it:
-
-- [cli.md](docs/cli.md): CLI reference; the config keys are documented in
-  [config.rs](crates/pipette-core/src/config.rs)
-- [operations.md](docs/operations.md): deployment, scheduling and runbooks
-- [ui/README.md](ui/README.md): the console app
-- [development.md](docs/development.md): building, testing and CI;
-  [ci/README.md](ci/README.md) for the checks
-- [adding-a-metric.md](docs/adding-a-metric.md): adding a measured field and its metric, here and in the clients
-- [third-party-attribution.md](docs/third-party-attribution.md): the license notices a release ships
-
-Eval methodology ([docs/methodology/](docs/methodology/)):
-[GPQA Diamond](docs/methodology/gpqa_diamond-2026.06.1.md),
-[IFBench](docs/methodology/ifbench-2026.06.1.md),
-[IFStruct](docs/methodology/ifstruct-release_v1_0.md),
-MATH-500 ([2026.06.1](docs/methodology/math_500-2026.06.1.md),
-[2026.10.1](docs/methodology/math_500-2026.10.1.md)), and how
-[vl_spec_decode rows pair](docs/methodology/vl-spec-decode.md).
-
-Design notes, the why behind decisions ([docs/design/](docs/design/)):
-[the vault](docs/design/vault-resources.md),
-[records on PostgreSQL](docs/design/sql-record-store.md),
-[the job queue on PostgreSQL](docs/design/sql-job-queue.md),
-[device telemetry](docs/design/device-telemetry.md),
-[the descriptor catalog](docs/design/descriptor-catalog.md),
-[vl_spec_decode](docs/design/vl-spec-decode.md) and its
-[dataset delivery](docs/design/vl-spec-decode-dataset-delivery.md).
+Design notes for work not yet built go in `docs/design/`.
 
 ## Contributing
 

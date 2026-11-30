@@ -117,7 +117,7 @@ Each object's fields, lifecycle and routes have one home:
   [Users: Permissions](api/users.md#permissions),
   [authentication.md §5.2](authentication.md#52-the-vocabulary),
   [§5.6](authentication.md#56-assignment) and
-  [§7](authentication.md#7-client-tags).
+  [Device administration: Client tags](api/devices.md#client-tags).
 - **Ways in** (pre-auth keys, spent markers, the first-sign-in mark, browser
   keys, Clerk tokens): [authentication.md §3.2](authentication.md#32-pre-auth-keys)
   and [§5.12](authentication.md#512-signing-in-from-a-browser).
@@ -358,6 +358,7 @@ flowchart TB
     subgraph cv["Client vocabulary"]
         submit_results
         perform_work
+        host_sessions
     end
 
     subgraph uv["User vocabulary"]
@@ -376,6 +377,10 @@ flowchart TB
         end
         subgraph descriptor_catalog["Descriptor catalog org entries"]
             edit_any_catalog --> edit_catalog
+        end
+        subgraph sessions["Sessions"]
+            open_any_sessions --> open_sessions
+            cancel_any_sessions
         end
     end
 ```
@@ -403,6 +408,9 @@ one.
 | `manage_any_orgs` | | | ● |
 | `edit_catalog` | ● | ● | ○ |
 | `edit_any_catalog` | | | ● |
+| `open_sessions` | | | ○ |
+| `open_any_sessions` | | | ● |
+| `cancel_any_sessions` | | | ● |
 
 What each bare verb reaches, and what its `_any_` form adds, is
 [Users: What each name opens](api/users.md#what-each-name-opens). Source:
@@ -995,9 +1003,9 @@ sequenceDiagram
     Note over M: at plan_lost_lease_limit losses the job is retired<br/>with a lease_lost failure
 ```
 
-The claim settles the lapsed leases of the device first. On the database queue,
-the claim handles the claims of a device one at a time, so the device never
-holds two live leases. Source: [queue.md](queue.md#claiming-a-job).
+The claim settles the lapsed leases of the device first, and handles the claims
+of a device one at a time, so the device never holds two live leases. Source:
+[queue.md](queue.md#claiming-a-job).
 
 ### 8.14. Offboarding an account
 

@@ -673,6 +673,14 @@ async fn adding_members_is_all_or_nothing() -> anyhow::Result<()> {
         campaign_of(state, &owner).await?,
     );
     let strangers = campaign_of(state, &personal(state, &stranger).await?).await?;
+    let session = pipette_pipeline::campaign_admin::session_campaign(
+        state.campaign_store.as_ref(),
+        &member.1,
+        &org.org_id,
+    )
+    .await?
+    .campaign_id
+    .to_string();
     added(state, &member, &other, &[&taken]).await?;
 
     let unknown = "campaign_0195c3e2a4f37b8c".to_owned();
@@ -693,6 +701,13 @@ async fn adding_members_is_all_or_nothing() -> anyhow::Result<()> {
                 [&a, &unknown],
                 StatusCode::NOT_FOUND,
                 format!("no campaign {unknown}"),
+            ),
+            (
+                [&a, &session],
+                StatusCode::CONFLICT,
+                format!(
+                    "campaign {session} is a session campaign: it holds the sessions of one account, and takes no other write"
+                ),
             ),
         ]
         .map(anyhow::Ok),

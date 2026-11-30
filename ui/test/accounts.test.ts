@@ -161,7 +161,8 @@ describe("the permission form", () => {
 
   test("draws each name as the server says the reader may grant and revoke it", () => {
     const choices = byName(permissionChoices(target));
-    expect(choices.read_plans).toEqual({ name: "read_plans", held: true, stored: true, offered: true, note: null });
+    expect(choices.read_plans).toMatchObject({ name: "read_plans", held: true, stored: true, offered: true, note: null });
+    expect(Object.values(choices).every((choice) => choice.description.length > 0)).toBe(true);
     expect(choices.read_orgs).toMatchObject({ held: true, stored: false, offered: false, note: "implied" });
     // Stored and beyond the reader: still revocable.
     expect(choices.submit_plans).toMatchObject({ offered: true, note: null });

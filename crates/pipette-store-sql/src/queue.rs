@@ -9,18 +9,25 @@ use anyhow::Context;
 use async_trait::async_trait;
 use jiff::Timestamp;
 use jiff_sqlx::ToSqlx;
+use sqlx::Postgres;
+use sqlx::postgres::PgArguments;
+use sqlx::query::QueryAs;
 
+use pipette_core::client_permission::{ClientPermissionSet, effective_holds};
 use pipette_core::denial::DenialRecord;
 use pipette_core::todo_filename::Lease;
 use pipette_plan_types::{
-    CachedArtifacts, CampaignId, ClientId, ExpiresAt, FailureCode, JobId, PlanStatus,
+    CachedArtifacts, CampaignId, ClientId, ClientPermission, ExpiresAt, FailureCode, JobId,
+    PlanStatus, SessionReadyReport,
 };
 use pipette_store::{
-    AvailEntry, CampaignBacklog, ClaimAffinity, ClaimOutcome, ClaimResult, ReclaimOutcome,
-    RecycleResult, RedateResult, ReindexBatch, ReindexJob, ReindexRequest, RenewLeaseResult,
-    TodoStore,
+    AvailEntry, CampaignBacklog, ClaimAffinity, ClaimOutcome, ClaimResult, LapsedSessionLease,
+    LeaseKind, LeaseRenewal, LeaseToSettle, ReclaimOutcome, RecycleResult, RedateResult,
+    ReindexBatch, ReindexJob, ReindexRequest, RenewLeaseResult, SessionQueueState,
+    SessionReadyResult, TodoStore, effective_lost_lease_limit,
 };
 
+use crate::permissions::decode_permissions;
 use crate::retry::retry;
 use crate::{SqlDatabase, plans::first_revision};
 
@@ -67,6 +74,76 @@ fn deadline(at: Option<jiff_sqlx::Timestamp>) -> ExpiresAt {
 
 fn parse_body(job: &JobId, body: &str) -> anyhow::Result<serde_json::Value> {
     serde_json::from_str(body).with_context(|| format!("invalid queue body for job {job}"))
+}
+
+type RenewalRow = (String, Option<jiff_sqlx::Timestamp>);
+
+// A matching ownership row stays locked through the grant or hand-back, so a
+// concurrent ownership change orders against the decision to deliver the body.
+macro_rules! session_org_matches {
+    ($org:literal, $client:literal) => {
+        concat!(
+            "(",
+            $org,
+            " IS NULL OR EXISTS (SELECT 1 FROM client_owners owner WHERE ",
+            "owner.client_id = ",
+            $client,
+            " AND owner.owner_type = 'org' AND ",
+            "owner.owner_id = ",
+            $org,
+            " FOR SHARE OF owner))"
+        )
+    };
+}
+
+/// Sample the clock after locking the row. A request that waited for the lock
+/// must decide against the current lease and the time at which it can renew it.
+fn renew_job_lease<'a>(
+    job: &'a str,
+    client: &'a str,
+    new_expiry: Timestamp,
+    renewal: LeaseRenewal,
+) -> QueryAs<'a, Postgres, RenewalRow, PgArguments> {
+    sqlx::query_as(
+        "WITH locked AS MATERIALIZED ( \
+           SELECT lease_expiry, leased_at, session_max_duration, session_grant_pending \
+           FROM queue_jobs WHERE job_id = $1 AND leased_by = $2 FOR UPDATE \
+         ), timed AS MATERIALIZED (SELECT *, clock_timestamp() AS checked_at FROM locked), \
+         verdict AS MATERIALIZED ( \
+           SELECT CASE \
+             WHEN session_max_duration IS NOT NULL AND lease_expiry <= checked_at \
+               THEN 'missing' \
+             WHEN session_grant_pending THEN 'missing' \
+             WHEN $4 AND session_max_duration IS NOT NULL AND leased_at IS NOT NULL \
+               AND checked_at - leased_at > session_max_duration THEN 'hard_limit' \
+             WHEN session_max_duration IS NOT NULL THEN 'renew_session' \
+             ELSE 'renew' END AS result FROM timed \
+         ), renewed AS ( \
+           UPDATE queue_jobs SET lease_expiry = CASE WHEN session_max_duration IS NULL \
+             THEN $3 ELSE GREATEST(lease_expiry, $3) END, revision = revision + 1 \
+           WHERE job_id = $1 AND (SELECT result FROM verdict) IN ('renew', 'renew_session') \
+           RETURNING expires_at \
+         ) SELECT COALESCE((SELECT result FROM verdict), ( \
+             SELECT 'other_holder' FROM queue_jobs WHERE job_id = $1 AND leased_by <> $2 \
+             AND (session_max_duration IS NULL OR lease_expiry > clock_timestamp()) \
+           ), 'missing'), \
+           (SELECT expires_at FROM renewed)",
+    )
+    .bind(job)
+    .bind(client)
+    .bind(to_second(new_expiry).to_sqlx())
+    .bind(renewal == LeaseRenewal::Heartbeat)
+}
+
+fn renewal_result((result, expires_at): RenewalRow) -> anyhow::Result<RenewLeaseResult> {
+    Ok(match result.as_str() {
+        "renew" => RenewLeaseResult::Renewed(deadline(expires_at)),
+        "renew_session" => RenewLeaseResult::RenewedSession(deadline(expires_at)),
+        "other_holder" => RenewLeaseResult::WrongClient,
+        "hard_limit" => RenewLeaseResult::PastSessionLimit,
+        "missing" => RenewLeaseResult::NotFound,
+        _ => anyhow::bail!("unknown queue renewal verdict: {result}"),
+    })
 }
 
 /// Serializes one client's claims until the transaction ends, so the client cannot
@@ -150,12 +227,13 @@ async fn settle_lapsed_in_transaction(
     lost_lease_limit: usize,
     now: Timestamp,
 ) -> anyhow::Result<bool> {
-    let mut lapsed: Vec<(String, jiff_sqlx::Timestamp, bool, bool)> = sqlx::query_as(
-        "SELECT j.job_id, j.lease_expiry, \
+    let mut lapsed: Vec<(String, jiff_sqlx::Timestamp, bool, bool, bool, bool)> = sqlx::query_as(
+        "SELECT j.job_id, j.lease_expiry, j.session_max_duration IS NOT NULL, \
          EXISTS (SELECT 1 FROM submission_outcomes s WHERE s.job_id = j.job_id), \
          EXISTS (SELECT 1 FROM submission_outcome_repairs r \
-                 WHERE r.job_id = j.job_id AND r.pending) \
+                 WHERE r.job_id = j.job_id AND r.pending), j.session_grant_pending \
          FROM queue_jobs j WHERE j.leased_by = $1 AND j.lease_expiry <= $2 \
+         AND (j.session_max_duration IS NULL OR j.lease_expiry <= transaction_timestamp()) \
          AND ($3::text IS NULL OR j.job_id <> $3) ORDER BY j.job_id FOR UPDATE OF j",
     )
     .bind(client)
@@ -164,7 +242,7 @@ async fn settle_lapsed_in_transaction(
     .fetch_all(&mut **tx)
     .await?;
     let mut needs_settlement = false;
-    while let Some((job, lease_expiry, recorded, pending)) = lapsed.pop() {
+    while let Some((job, lease_expiry, session, recorded, pending, undelivered)) = lapsed.pop() {
         if pending {
             needs_settlement = true;
             continue;
@@ -176,26 +254,30 @@ async fn settle_lapsed_in_transaction(
                 .await?;
             continue;
         }
-        sqlx::query(RECORD_LOST_LEASE)
-            .bind(&job)
-            .bind(client)
-            .bind(lease_expiry)
-            .execute(&mut **tx)
-            .await?;
-        if lost_lease_limit > 0 {
-            let (losses,): (i64,) =
-                sqlx::query_as("SELECT count(*) FROM queue_lost_leases WHERE job_id = $1")
-                    .bind(&job)
-                    .fetch_one(&mut **tx)
-                    .await?;
-            if usize::try_from(losses).unwrap_or(usize::MAX) >= lost_lease_limit {
-                needs_settlement = true;
-                continue;
+        if !undelivered {
+            sqlx::query(RECORD_LOST_LEASE)
+                .bind(&job)
+                .bind(client)
+                .bind(lease_expiry)
+                .execute(&mut **tx)
+                .await?;
+            let limit = effective_lost_lease_limit(session, lost_lease_limit);
+            if limit > 0 {
+                let (losses,): (i64,) =
+                    sqlx::query_as("SELECT count(*) FROM queue_lost_leases WHERE job_id = $1")
+                        .bind(&job)
+                        .fetch_one(&mut **tx)
+                        .await?;
+                if usize::try_from(losses).unwrap_or(usize::MAX) >= limit {
+                    needs_settlement = true;
+                    continue;
+                }
             }
         }
         sqlx::query(
-            "UPDATE queue_jobs SET leased_by = NULL, lease_expiry = NULL, \
-             needs_reindex = true, revision = revision + 1 WHERE job_id = $1",
+            "UPDATE queue_jobs SET leased_by = NULL, lease_expiry = NULL, leased_at = NULL, \
+             session_grant_pending = false, needs_reindex = true, revision = revision + 1 \
+             WHERE job_id = $1",
         )
         .bind(&job)
         .execute(&mut **tx)
@@ -253,6 +335,14 @@ impl LeaseRow {
             lease_expiry: self.lease_expiry.to_jiff(),
         })
     }
+}
+
+#[derive(sqlx::FromRow)]
+struct LeaseSettlementRow {
+    #[sqlx(flatten)]
+    lease: LeaseRow,
+    session: bool,
+    session_grant_pending: bool,
 }
 
 #[async_trait]
@@ -430,6 +520,42 @@ impl TodoStore for SqlTodoStore {
         Ok(rows.into_iter().filter_map(LeaseRow::lease).collect())
     }
 
+    async fn leases_for_settlement(
+        &self,
+        client: Option<&ClientId>,
+    ) -> anyhow::Result<Vec<LeaseToSettle>> {
+        let rows: Vec<LeaseSettlementRow> = self
+            .db
+            .fetch_all("leases for settlement", || match client {
+                Some(client) => sqlx::query_as(
+                    "SELECT job_id, expires_at, leased_by, lease_expiry, \
+                     session_max_duration IS NOT NULL AS session, session_grant_pending \
+                     FROM queue_jobs WHERE leased_by = $1",
+                )
+                .bind(client.as_str()),
+                None => sqlx::query_as(
+                    "SELECT job_id, expires_at, leased_by, lease_expiry, \
+                     session_max_duration IS NOT NULL AS session, session_grant_pending \
+                     FROM queue_jobs WHERE leased_by IS NOT NULL",
+                ),
+            })
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let kind = match (row.session, row.session_grant_pending) {
+                    (false, _) => LeaseKind::Benchmark,
+                    (true, true) => LeaseKind::PendingSession,
+                    (true, false) => LeaseKind::DeliveredSession,
+                };
+                Some(LeaseToSettle {
+                    lease: row.lease.lease()?,
+                    kind,
+                })
+            })
+            .collect())
+    }
+
     async fn get_leased(
         &self,
         job_id: &JobId,
@@ -459,29 +585,130 @@ impl TodoStore for SqlTodoStore {
         job_id: &JobId,
         client_id: &ClientId,
         new_expiry: Timestamp,
+        renewal: LeaseRenewal,
     ) -> anyhow::Result<RenewLeaseResult> {
-        // The outer read sees the pre-statement holder, including on a zero-row update.
-        let (changed, exp, holder): (bool, Option<jiff_sqlx::Timestamp>, Option<String>) = self
+        let row = self
             .db
             .fetch_one("renew queue lease", || {
+                renew_job_lease(job_id.as_str(), client_id.as_str(), new_expiry, renewal)
+            })
+            .await?;
+        renewal_result(row)
+    }
+
+    async fn report_session_ready(
+        &self,
+        job_id: &JobId,
+        client_id: &ClientId,
+        report: &SessionReadyReport,
+    ) -> anyhow::Result<SessionReadyResult> {
+        let report = serde_json::to_string(report)?;
+        // Sample the clock after the lock, as a renewal does.
+        let (verdict,): (String,) = self
+            .db
+            .fetch_one("store session ready report", || {
                 sqlx::query_as(
-                    "WITH renewed AS ( UPDATE queue_jobs SET lease_expiry = $3, \
-                     revision = revision + 1 WHERE job_id = $1 AND leased_by = $2 \
-                     RETURNING expires_at) SELECT EXISTS (SELECT 1 FROM renewed), \
-                     (SELECT expires_at FROM renewed), (SELECT leased_by FROM \
-                     queue_jobs WHERE job_id = $1)",
+                    "WITH locked AS MATERIALIZED ( \
+                       SELECT leased_by, lease_expiry, leased_at, session_max_duration, \
+                       session_grant_pending \
+                       FROM queue_jobs WHERE job_id = $1 FOR UPDATE \
+                     ), timed AS MATERIALIZED ( \
+                       SELECT *, clock_timestamp() AS checked_at FROM locked \
+                     ), verdict AS MATERIALIZED ( \
+                       SELECT CASE \
+                         WHEN leased_by IS NULL THEN 'missing' \
+                         WHEN leased_by <> $2 THEN CASE \
+                           WHEN session_max_duration IS NULL OR lease_expiry > checked_at \
+                             THEN 'other_holder' ELSE 'missing' END \
+                         WHEN session_max_duration IS NULL THEN 'not_session' \
+                         WHEN lease_expiry <= checked_at OR session_grant_pending THEN 'missing' \
+                         WHEN leased_at IS NOT NULL AND checked_at - leased_at > session_max_duration \
+                           THEN 'hard_limit' \
+                         ELSE 'stored' END AS result FROM timed \
+                     ), stored AS ( \
+                       UPDATE queue_jobs SET session_ready = $3::jsonb \
+                       WHERE job_id = $1 AND (SELECT result FROM verdict) = 'stored' \
+                     ) SELECT COALESCE((SELECT result FROM verdict), 'missing')",
                 )
                 .bind(job_id.as_str())
                 .bind(client_id.as_str())
-                .bind(to_second(new_expiry).to_sqlx())
+                .bind(&report)
             })
             .await?;
-        Ok(if changed {
-            RenewLeaseResult::Renewed(deadline(exp))
-        } else if holder.is_some() {
-            RenewLeaseResult::WrongClient
-        } else {
-            RenewLeaseResult::NotFound
+        Ok(match verdict.as_str() {
+            "stored" => SessionReadyResult::Stored,
+            "other_holder" => SessionReadyResult::WrongClient,
+            "not_session" => SessionReadyResult::NotSession,
+            "hard_limit" => SessionReadyResult::PastSessionLimit,
+            "missing" => SessionReadyResult::NotFound,
+            _ => anyhow::bail!("unknown session ready verdict: {verdict}"),
+        })
+    }
+
+    async fn session_queue_state(&self, job_id: &JobId) -> anyhow::Result<SessionQueueState> {
+        type Row = (bool, bool, Option<jiff_sqlx::Timestamp>, Option<String>);
+        let row: Option<Row> = self
+            .db
+            .fetch_optional("read session queue state", || {
+                sqlx::query_as(
+                    "WITH job AS ( \
+                       SELECT *, leased_by IS NOT NULL AND NOT session_grant_pending AS delivered \
+                       FROM queue_jobs WHERE job_id = $1 \
+                     ) SELECT delivered, CASE WHEN delivered THEN \
+                       (lease_expiry > statement_timestamp()) IS TRUE AND \
+                       (statement_timestamp() - leased_at > session_max_duration) IS NOT TRUE \
+                     ELSE (lease_expiry > statement_timestamp()) IS TRUE OR \
+                       (expires_at < statement_timestamp()) IS NOT TRUE END, \
+                     leased_at, session_ready::text FROM job",
+                )
+                .bind(job_id.as_str())
+            })
+            .await?;
+        let Some((delivered, live, leased_at, ready)) = row else {
+            return Ok(SessionQueueState::Gone);
+        };
+        Ok(match (delivered, live) {
+            (_, false) => SessionQueueState::Lapsed,
+            (false, true) => SessionQueueState::Waiting,
+            (true, true) => SessionQueueState::Leased {
+                leased_at: leased_at.map(|at| at.to_jiff()),
+                ready: ready
+                    .map(|text| serde_json::from_str(&text))
+                    .transpose()
+                    .with_context(|| format!("invalid session ready report for job {job_id}"))?,
+            },
+        })
+    }
+
+    async fn get_lapsed_session_lease(
+        &self,
+        lease: &Lease,
+    ) -> anyhow::Result<Option<LapsedSessionLease>> {
+        let row: Option<(Option<String>,)> = self
+            .db
+            .fetch_optional("confirm lapsed session lease", || {
+                sqlx::query_as(
+                    "SELECT CASE WHEN NOT session_grant_pending THEN body END FROM queue_jobs \
+                 WHERE job_id = $1 AND expires_at IS NOT DISTINCT FROM $2 \
+                 AND leased_by = $3 AND lease_expiry = $4 AND session_max_duration IS NOT NULL \
+                 AND lease_expiry <= clock_timestamp() FOR SHARE",
+                )
+                .bind(lease.job_id.as_str())
+                .bind(expiry(lease.expires_at).map(ToSqlx::to_sqlx))
+                .bind(lease.client_id.as_str())
+                .bind(to_second(lease.lease_expiry).to_sqlx())
+            })
+            .await?;
+        Ok(match row {
+            None => None,
+            Some((None,)) => Some(LapsedSessionLease::PendingGrant),
+            Some((Some(body),)) => {
+                self.record_body_reads(1);
+                Some(LapsedSessionLease::Delivered(parse_body(
+                    &lease.job_id,
+                    &body,
+                )?))
+            }
         })
     }
 
@@ -519,12 +746,17 @@ impl TodoStore for SqlTodoStore {
         let row: Option<(String,)> = self
             .db
             .fetch_optional("claim queue job", || {
-                sqlx::query_as(
-                    "UPDATE queue_jobs SET leased_by = $3, lease_expiry = $4, revision \
-                     = revision + 1 WHERE job_id = $1 AND expires_at IS NOT DISTINCT \
-                     FROM $2 AND (leased_by IS NULL OR (leased_by = $3 AND \
-                     lease_expiry = $4)) RETURNING body",
-                )
+                sqlx::query_as(concat!(
+                    "UPDATE queue_jobs SET leased_by = $3, lease_expiry = $4, leased_at = \
+                     CASE WHEN leased_by IS NULL THEN CASE WHEN session_max_duration IS NULL \
+                     THEN date_trunc('second', now()) ELSE now() END ELSE \
+                     leased_at END, session_grant_pending = leased_by IS NOT NULL AND session_grant_pending, \
+                     revision = revision + 1 WHERE job_id = $1 AND expires_at \
+                     IS NOT DISTINCT FROM $2 AND (leased_by IS NULL OR (leased_by = $3 AND \
+                     lease_expiry = $4)) AND ",
+                    session_org_matches!("queue_jobs.session_org_id", "$3"),
+                    " RETURNING body",
+                ))
                 .bind(job_id.to_string())
                 .bind(expiry(expires_at).map(ToSqlx::to_sqlx))
                 .bind(client_id.to_string())
@@ -566,16 +798,28 @@ impl TodoStore for SqlTodoStore {
             String,
             Option<jiff_sqlx::Timestamp>,
             jiff_sqlx::Timestamp,
-        )> = sqlx::query_as(
-            "SELECT job_id, body, expires_at, lease_expiry FROM queue_jobs WHERE leased_by \
-                 = $1 AND lease_expiry > $2 ORDER BY lease_expiry DESC LIMIT 1",
-        )
+            bool,
+            bool,
+        )> = sqlx::query_as(concat!(
+            "SELECT job_id, body, expires_at, lease_expiry, session_max_duration IS NOT NULL, \
+                 session_grant_pending OR NOT ",
+            session_org_matches!("queue_jobs.session_org_id", "$1"),
+            " FROM queue_jobs WHERE leased_by = $1 AND (lease_expiry > $2 OR \
+                 (session_max_duration IS NOT NULL AND lease_expiry > transaction_timestamp())) \
+                 ORDER BY lease_expiry DESC LIMIT 1",
+        ))
         .bind(client)
         .bind(now.to_sqlx())
         .fetch_optional(&mut *tx)
         .await?;
         self.record_body_reads(usize::from(held.is_some()));
-        let outcome = if let Some((job, body, expires_at, held_until)) = held {
+        let outcome = if let Some((job, body, expires_at, held_until, session, grant_blocked)) =
+            held
+        {
+            if grant_blocked {
+                tx.commit().await?;
+                return Ok(ClaimOutcome::Empty);
+            }
             let job_id = valid_job(&job).context("the held queue row has an invalid job id")?;
             let body = parse_body(&job_id, &body)?;
             let lease = Lease {
@@ -588,7 +832,8 @@ impl TodoStore for SqlTodoStore {
                 tx.commit().await?;
                 return Ok(ClaimOutcome::CheckHeldLease { lease, body });
             }
-            let withheld = if lost_lease_limit > 0 {
+            let limit = effective_lost_lease_limit(session, lost_lease_limit);
+            let withheld = if limit > 0 {
                 sqlx::query(RECORD_LOST_LEASE)
                     .bind(&job)
                     .bind(client)
@@ -600,17 +845,36 @@ impl TodoStore for SqlTodoStore {
                         .bind(&job)
                         .fetch_one(&mut *tx)
                         .await?;
-                usize::try_from(losses).unwrap_or(usize::MAX) >= lost_lease_limit
+                usize::try_from(losses).unwrap_or(usize::MAX) >= limit
             } else {
                 false
             };
             if withheld {
-                ClaimOutcome::Withheld(lease)
+                ClaimOutcome::Withheld { lease, limit }
             } else {
                 ClaimOutcome::HandedBack { lease, body }
             }
         } else {
             let (models, runtimes) = cached_keys(&mut tx, client, cached).await?;
+            // A positive authorization requires an existing row. Hold it until
+            // commit so a permission replacement or deletion orders against the grant.
+            let permissions: Option<String> = sqlx::query_scalar(
+                "SELECT body FROM client_permissions WHERE client_id = $1 FOR SHARE",
+            )
+            .bind(client)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let permissions: Option<ClientPermissionSet> = permissions
+                .as_deref()
+                .map(decode_permissions)
+                .transpose()
+                .with_context(|| format!("reading the permission set of {client}"))?;
+            let may_grant_session = [
+                ClientPermission::PerformWork,
+                ClientPermission::HostSessions,
+            ]
+            .into_iter()
+            .all(|permission| effective_holds(permissions.as_ref(), permission));
             // `is_expired` keeps a job whose deadline is exactly `now`. Within one
             // deadline: the fewer smaller runs of its family the queue holds, leased
             // or not, the sooner a job goes, so a device takes a larger run only when
@@ -618,41 +882,50 @@ impl TodoStore for SqlTodoStore {
             // lease, so devices spread across the models. Then a job whose model and
             // runtime the client holds, then one whose model it holds, then one whose
             // runtime it holds, then any job.
-            let pick: Option<(String, String, Option<jiff_sqlx::Timestamp>, bool, bool)> =
-                sqlx::query_as(
+            let pick: Option<(String, String, Option<jiff_sqlx::Timestamp>, bool, bool, bool)> =
+                sqlx::query_as(concat!(
                     "WITH busy AS (SELECT l.model_key, count(*) AS leases FROM queue_jobs l WHERE \
                      l.leased_by IS NOT NULL AND l.leased_by <> $1 AND l.lease_expiry > $2 AND \
                      EXISTS (SELECT 1 FROM queue_eligibility e WHERE e.client_id = $1 AND \
                      e.job_id = l.job_id) GROUP BY l.model_key) SELECT j.job_id, j.body, \
                      j.expires_at, (j.model_key = ANY($4)) IS TRUE AS model_held, \
-                     (j.runtime_key = ANY($5)) IS TRUE AS runtime_held FROM queue_eligibility e \
+                     (j.runtime_key = ANY($5)) IS TRUE AS runtime_held, \
+                     j.session_max_duration IS NOT NULL FROM queue_eligibility e \
                      JOIN queue_jobs j ON j.job_id = e.job_id LEFT JOIN busy b \
                      ON b.model_key = j.model_key WHERE \
                      e.client_id = $1 AND j.leased_by IS NULL AND (j.expires_at IS NULL OR \
                      j.expires_at >= $2) AND NOT EXISTS (SELECT 1 FROM queue_denials d WHERE \
                      d.job_id = j.job_id AND d.client_id = $1) AND NOT (j.job_id = ANY($3)) \
-                     ORDER BY j.expires_at ASC NULLS LAST, (SELECT count(*) FROM queue_jobs s \
+                     AND (j.session_max_duration IS NULL OR $6) AND ",
+                    session_org_matches!("j.session_org_id", "$1"),
+                    " ORDER BY \
+                     j.session_max_duration IS NOT NULL DESC, j.expires_at ASC NULLS LAST, (SELECT count(*) FROM queue_jobs s \
                      WHERE s.family_key = j.family_key AND queue_sizes_below(s.sizes, j.sizes)) \
                      ASC, COALESCE(b.leases, 0) ASC, model_held DESC, runtime_held DESC, \
                      random() LIMIT 1 FOR UPDATE OF j SKIP LOCKED",
-                )
+                ))
                 .bind(client)
                 .bind(now.to_sqlx())
                 .bind(&passed_over)
                 .bind(&models)
                 .bind(&runtimes)
+                .bind(may_grant_session)
                 .fetch_optional(&mut *tx)
                 .await?;
             self.record_body_reads(usize::from(pick.is_some()));
             match pick {
-                Some((job, body, expires_at, model_held, runtime_held)) => {
+                Some((job, body, expires_at, model_held, runtime_held, session)) => {
                     sqlx::query(
-                        "UPDATE queue_jobs SET leased_by = $2, lease_expiry = $3, revision = \
-                         revision + 1 WHERE job_id = $1",
+                        "UPDATE queue_jobs SET leased_by = $2, lease_expiry = $3, leased_at = \
+                         CASE WHEN session_max_duration IS NULL THEN date_trunc('second', \
+                         $4::timestamptz) ELSE $4 END, \
+                         session_grant_pending = session_max_duration IS NOT NULL, \
+                         revision = revision + 1 WHERE job_id = $1",
                     )
                     .bind(&job)
                     .bind(client)
                     .bind(lease_expiry.to_sqlx())
+                    .bind(now.to_sqlx())
                     .execute(&mut *tx)
                     .await?;
                     sqlx::query(RECORD_LAST_GRANT)
@@ -674,6 +947,7 @@ impl TodoStore for SqlTodoStore {
                         lease,
                         body,
                         affinity: ClaimAffinity::new(model_held, runtime_held),
+                        session,
                     }
                 }
                 None => ClaimOutcome::Empty,
@@ -681,6 +955,48 @@ impl TodoStore for SqlTodoStore {
         };
         tx.commit().await?;
         Ok(outcome)
+    }
+
+    async fn confirm_session_grant(
+        &self,
+        lease: &Lease,
+        started_at: Timestamp,
+    ) -> anyhow::Result<bool> {
+        let mut tx = self.db.begin_read_committed().await?;
+        let changed = sqlx::query(concat!(
+            "WITH locked AS MATERIALIZED (SELECT job_id, lease_expiry FROM queue_jobs \
+                 WHERE job_id = $1 AND expires_at IS NOT DISTINCT FROM $2 AND leased_by = $3 \
+                 AND lease_expiry = $4 AND leased_at = $5 AND session_grant_pending FOR UPDATE) \
+                 UPDATE queue_jobs SET session_grant_pending = false, revision = revision + 1 \
+                 WHERE job_id = (SELECT job_id FROM locked WHERE lease_expiry > clock_timestamp()) \
+                 AND NOT EXISTS (SELECT 1 FROM queue_reindex_requests WHERE client_id = $3) \
+                 AND EXISTS (SELECT 1 FROM clients WHERE client_id = $3) AND ",
+            session_org_matches!("queue_jobs.session_org_id", "$3"),
+        ))
+        .bind(lease.job_id.to_string())
+        .bind(expiry(lease.expires_at).map(ToSqlx::to_sqlx))
+        .bind(lease.client_id.to_string())
+        .bind(to_second(lease.lease_expiry).to_sqlx())
+        .bind(started_at.to_sqlx())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if changed == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        crate::session_audit::append_started(&mut tx, &lease.job_id, &lease.client_id, started_at)
+            .await?;
+        let live: bool = sqlx::query_scalar("SELECT $1 > clock_timestamp()")
+            .bind(to_second(lease.lease_expiry).to_sqlx())
+            .fetch_one(&mut *tx)
+            .await?;
+        if !live {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// One `READ COMMITTED` transaction, as [`Self::claim_for_client`]'s.
@@ -703,41 +1019,33 @@ impl TodoStore for SqlTodoStore {
             return Ok(ReclaimOutcome::SettlementRequired);
         }
 
-        let renewed = sqlx::query(
-            "UPDATE queue_jobs SET lease_expiry = $3, revision = revision + 1 WHERE job_id = $1 \
-             AND leased_by = $2",
-        )
-        .bind(job)
-        .bind(client)
-        .bind(lease_expiry.to_sqlx())
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-            > 0;
-        let outcome = if renewed {
-            ReclaimOutcome::Renewed
-        } else {
-            let holder: Option<Option<String>> =
-                sqlx::query_scalar("SELECT leased_by FROM queue_jobs WHERE job_id = $1")
-                    .bind(job)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-            if holder.flatten().is_some() {
-                ReclaimOutcome::LeasedElsewhere
-            } else {
+        let renewal = renew_job_lease(job, client, lease_expiry, LeaseRenewal::Heartbeat)
+            .fetch_one(&mut *tx)
+            .await?;
+        let outcome = match renewal_result(renewal)? {
+            RenewLeaseResult::Renewed(_) | RenewLeaseResult::RenewedSession(_) => {
+                ReclaimOutcome::Renewed
+            }
+            RenewLeaseResult::WrongClient => ReclaimOutcome::LeasedElsewhere,
+            RenewLeaseResult::PastSessionLimit => ReclaimOutcome::PastSessionLimit,
+            RenewLeaseResult::NotFound => {
                 let granted: Option<(String, Option<jiff_sqlx::Timestamp>)> = sqlx::query_as(
-                    "UPDATE queue_jobs j SET leased_by = $2, lease_expiry = $3, revision = \
-                     revision + 1 WHERE j.job_id = $1 AND j.leased_by IS NULL AND (j.expires_at \
-                     IS NULL OR j.expires_at >= $4) AND EXISTS (SELECT 1 FROM queue_eligibility \
+                    "UPDATE queue_jobs j SET leased_by = $2, lease_expiry = $3, leased_at = $5, \
+                     revision = revision + 1 WHERE j.job_id = $1 AND j.leased_by IS NULL AND \
+                     j.session_max_duration IS NULL AND j.session_org_id IS NULL AND (j.expires_at IS NULL OR \
+                     j.expires_at >= $4) AND EXISTS (SELECT 1 FROM queue_eligibility \
                      e WHERE e.client_id = $2 AND e.job_id = $1) AND NOT EXISTS (SELECT 1 FROM \
                      queue_denials d WHERE d.job_id = $1 AND d.client_id = $2) AND NOT EXISTS \
-                     (SELECT 1 FROM queue_jobs o WHERE o.leased_by = $2 AND o.lease_expiry > $4) \
+                     (SELECT 1 FROM queue_jobs o WHERE o.leased_by = $2 AND (o.lease_expiry > $4 \
+                     OR (o.session_max_duration IS NOT NULL AND \
+                         o.lease_expiry > transaction_timestamp()))) \
                      RETURNING j.body, j.expires_at",
                 )
                 .bind(job)
                 .bind(client)
                 .bind(lease_expiry.to_sqlx())
                 .bind(now.to_sqlx())
+                .bind(to_second(now).to_sqlx())
                 .fetch_optional(&mut *tx)
                 .await?;
                 self.record_body_reads(usize::from(granted.is_some()));
@@ -830,15 +1138,23 @@ impl TodoStore for SqlTodoStore {
         lease_expiry: Timestamp,
     ) -> anyhow::Result<RecycleResult> {
         // A lost recycle race succeeds only when the exact available key exists.
-        let (changed, available): (bool, bool) = self
+        let (retiring, available): (Option<bool>, bool) = self
             .db
             .fetch_one("recycle queue lease", || {
                 sqlx::query_as(
-                    "WITH recycled AS (UPDATE queue_jobs SET leased_by = NULL, \
-                     lease_expiry = NULL, needs_reindex = true, revision = revision + 1 \
-                     WHERE job_id = $1 AND expires_at IS NOT DISTINCT FROM $2 AND leased_by = $3 AND \
-                     lease_expiry = $4 RETURNING 1) SELECT EXISTS (SELECT 1 FROM \
-                     recycled), EXISTS (SELECT 1 FROM queue_jobs WHERE job_id = $1 AND \
+                    "WITH locked AS MATERIALIZED (SELECT job_id, session_max_duration IS NOT NULL \
+                     AND NOT session_grant_pending AS retire \
+                     FROM queue_jobs WHERE job_id = $1 AND expires_at IS NOT DISTINCT FROM $2 \
+                     AND leased_by = $3 AND lease_expiry = $4 FOR UPDATE), \
+                     released AS (UPDATE queue_jobs j SET \
+                     leased_by = CASE WHEN locked.retire THEN j.leased_by END, \
+                     lease_expiry = CASE WHEN locked.retire THEN \
+                         LEAST(j.lease_expiry, date_trunc('second', clock_timestamp())) END, \
+                     leased_at = CASE WHEN locked.retire THEN j.leased_at END, \
+                     session_grant_pending = false, needs_reindex = NOT locked.retire OR j.needs_reindex, \
+                     revision = j.revision + 1 FROM locked WHERE j.job_id = locked.job_id \
+                     RETURNING locked.retire) SELECT (SELECT retire FROM released), \
+                     EXISTS (SELECT 1 FROM queue_jobs WHERE job_id = $1 AND \
                      leased_by IS NULL AND expires_at IS NOT DISTINCT FROM $2)",
                 )
                 .bind(job_id.to_string())
@@ -847,10 +1163,11 @@ impl TodoStore for SqlTodoStore {
                 .bind(to_second(lease_expiry).to_sqlx())
             })
             .await?;
-        Ok(if changed || available {
-            RecycleResult::Recycled
-        } else {
-            RecycleResult::Gone
+        Ok(match retiring {
+            Some(true) => RecycleResult::RetiringSession,
+            Some(false) => RecycleResult::Recycled,
+            None if available => RecycleResult::Recycled,
+            None => RecycleResult::Gone,
         })
     }
 
@@ -2784,7 +3101,9 @@ mod tests {
 
         // A heartbeat changes the lease while its access check is in flight.
         let renewed = until + jiff::SignedDuration::from_mins(1);
-        store.renew_lease(&job, &client, renewed).await?;
+        store
+            .renew_lease(&job, &client, renewed, LeaseRenewal::Heartbeat)
+            .await?;
         let result = store
             .claim_for_client(&client, renewed, 2, &[], Some(&lease), None, at)
             .await?;
@@ -2795,7 +3114,7 @@ mod tests {
         let result = store
             .claim_for_client(&client, renewed, 2, &[], Some(&lease), None, at)
             .await?;
-        assert!(matches!(result, ClaimOutcome::Withheld(_)));
+        assert!(matches!(result, ClaimOutcome::Withheld { .. }));
         assert_eq!(store.list_lost_leases(&job).await?.len(), 2);
         Ok(())
     }
@@ -3980,7 +4299,9 @@ mod tests {
         ));
         let renewed = at + jiff::SignedDuration::from_secs(60);
         assert_eq!(
-            store.renew_lease(&job, &client, renewed).await?,
+            store
+                .renew_lease(&job, &client, renewed, LeaseRenewal::Heartbeat)
+                .await?,
             RenewLeaseResult::Renewed(ExpiresAt::Never)
         );
         assert!(
@@ -4245,7 +4566,12 @@ mod tests {
                 }
                 Step::Renew => assert_eq!(
                     store
-                        .renew_lease(&job, &client, at + jiff::SignedDuration::from_secs(60))
+                        .renew_lease(
+                            &job,
+                            &client,
+                            at + jiff::SignedDuration::from_secs(60),
+                            LeaseRenewal::Heartbeat
+                        )
                         .await?,
                     RenewLeaseResult::Renewed(ExpiresAt::Never)
                 ),
@@ -4271,6 +4597,853 @@ mod tests {
             assert_eq!(current, previous + 1, "{step:?}");
             previous = current;
         }
+        Ok(())
+    }
+
+    async fn leased_at(test_db: &TestDb, job: &JobId) -> anyhow::Result<Option<Timestamp>> {
+        let at: Option<jiff_sqlx::Timestamp> =
+            sqlx::query_scalar("SELECT leased_at FROM queue_jobs WHERE job_id = $1")
+                .bind(job.as_str())
+                .fetch_one(test_db.db().pool())
+                .await?;
+        Ok(at.map(|at| at.to_jiff()))
+    }
+
+    /// A grant records the start of the lease and a renewal keeps it.
+    /// An explicit recycle or a claim-time recycle clears it.
+    #[tokio::test]
+    async fn leased_at_follows_the_lease() -> anyhow::Result<()> {
+        let test_db = test_db_or_skip!();
+        let store = SqlTodoStore::new(test_db.db().clone());
+        let client = ClientId::try_new("lease_start")?;
+        register_client(&test_db, client.clone()).await?;
+        let job = JobId::try_new("lease-start-job")?;
+        seed_artifact_job(&store, &client, &job, "A", "R", ExpiresAt::Never).await?;
+        let hour = jiff::SignedDuration::from_hours(1);
+        let at = now()?;
+        let start = to_second(at);
+
+        let outcome = store
+            .claim_for_client(&client, at + hour, 0, &[], None, None, at)
+            .await?;
+        anyhow::ensure!(
+            matches!(outcome, ClaimOutcome::Granted { .. }),
+            "expected a grant, got {outcome:?}"
+        );
+        assert_eq!(leased_at(&test_db, &job).await?, Some(start), "claim");
+
+        let later = at + jiff::SignedDuration::from_mins(5);
+        store
+            .renew_lease(&job, &client, later + hour, LeaseRenewal::Heartbeat)
+            .await?;
+        assert_eq!(leased_at(&test_db, &job).await?, Some(start), "heartbeat");
+        let outcome = store
+            .reclaim_for_client(&job, &client, later + hour, 0, later)
+            .await?;
+        assert!(matches!(outcome, ReclaimOutcome::Renewed), "{outcome:?}");
+        assert_eq!(
+            leased_at(&test_db, &job).await?,
+            Some(start),
+            "reclaim renewal"
+        );
+
+        store
+            .recycle_lease(&job, ExpiresAt::Never, &client, to_second(later + hour))
+            .await?;
+        assert_eq!(leased_at(&test_db, &job).await?, None, "recycle");
+
+        let outcome = store
+            .reclaim_for_client(&job, &client, later + hour, 0, later)
+            .await?;
+        anyhow::ensure!(
+            matches!(outcome, ReclaimOutcome::Granted { .. }),
+            "expected a reclaim grant, got {outcome:?}"
+        );
+        assert_eq!(
+            leased_at(&test_db, &job).await?,
+            Some(to_second(later)),
+            "reclaim grant"
+        );
+
+        // The next claim finds the lease lapsed and recycles it. Passing the
+        // job over keeps the claim from granting it again.
+        let lapsed = later + hour + hour;
+        let outcome = store
+            .claim_for_client(
+                &client,
+                lapsed + hour,
+                0,
+                std::slice::from_ref(&job),
+                None,
+                None,
+                lapsed,
+            )
+            .await?;
+        assert!(matches!(outcome, ClaimOutcome::Empty), "{outcome:?}");
+        assert_eq!(leased_at(&test_db, &job).await?, None, "lapsed lease");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_older_writer_clears_the_previous_lease_start() -> anyhow::Result<()> {
+        let test_db = test_db_or_skip!();
+        let store = SqlTodoStore::new(test_db.db().clone());
+        let client = ClientId::try_new("legacy_recycler")?;
+        let job = JobId::try_new("legacy-recycle-job")?;
+        enqueue(&store, &job).await?;
+        let until = to_second(now()? + jiff::SignedDuration::from_hours(1));
+        let claim = store
+            .claim_job(&job, ExpiresAt::Never, &client, until)
+            .await?;
+        assert!(matches!(claim, ClaimResult::Claimed(_)));
+        assert!(leased_at(&test_db, &job).await?.is_some());
+
+        // The previous binary recycles the lease without writing leased_at.
+        let recycled = sqlx::query(
+            "UPDATE queue_jobs SET leased_by = NULL, lease_expiry = NULL, needs_reindex = true, \
+             revision = revision + 1 WHERE job_id = $1 AND expires_at IS NULL AND leased_by = $2 \
+             AND lease_expiry = $3",
+        )
+        .bind(job.as_str())
+        .bind(client.as_str())
+        .bind(until.to_sqlx())
+        .execute(test_db.db().pool())
+        .await?;
+        assert_eq!(recycled.rows_affected(), 1);
+        assert_eq!(leased_at(&test_db, &job).await?, None);
+
+        let granted = sqlx::query(
+            "UPDATE queue_jobs SET leased_by = $2, lease_expiry = $3, revision = revision + 1 \
+             WHERE job_id = $1 AND expires_at IS NULL AND leased_by IS NULL",
+        )
+        .bind(job.as_str())
+        .bind(client.as_str())
+        .bind((until + jiff::SignedDuration::from_hours(1)).to_sqlx())
+        .execute(test_db.db().pool())
+        .await?;
+        assert_eq!(granted.rows_affected(), 1);
+        assert_eq!(leased_at(&test_db, &job).await?, None);
+        Ok(())
+    }
+
+    /// `claim_job` stamps a grant with the database clock, and a repeat of the
+    /// same claim keeps the first stamp.
+    #[tokio::test]
+    async fn a_repeated_claim_keeps_its_lease_start() -> anyhow::Result<()> {
+        let test_db = test_db_or_skip!();
+        let store = SqlTodoStore::new(test_db.db().clone());
+        let client = ClientId::try_new("repeat_claimer")?;
+        let job = JobId::try_new("repeat-claim-job")?;
+        enqueue(&store, &job).await?;
+        let until = now()? + jiff::SignedDuration::from_hours(1);
+        let database_second = || {
+            sqlx::query_scalar::<_, jiff_sqlx::Timestamp>(
+                "SELECT date_trunc('second', clock_timestamp())",
+            )
+            .fetch_one(test_db.db().pool())
+        };
+        let before = database_second().await?.to_jiff();
+        store
+            .claim_job(&job, ExpiresAt::Never, &client, until)
+            .await?;
+        let after = database_second().await?.to_jiff();
+        let first = leased_at(&test_db, &job)
+            .await?
+            .context("a claim sets leased_at")?;
+        assert_eq!(first.subsec_nanosecond(), 0);
+        assert!(
+            (before..=after).contains(&first),
+            "{first} outside {before}..={after}"
+        );
+        sqlx::query(
+            "UPDATE queue_jobs SET leased_at = leased_at - interval '1 minute' WHERE job_id = $1",
+        )
+        .bind(job.as_str())
+        .execute(test_db.db().pool())
+        .await?;
+        let first = first - jiff::SignedDuration::from_mins(1);
+        let repeat = store
+            .claim_job(&job, ExpiresAt::Never, &client, until)
+            .await?;
+        assert!(matches!(repeat, ClaimResult::Claimed(_)));
+        assert_eq!(leased_at(&test_db, &job).await?, Some(first));
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::session(
+        r#"{"spec": {"benchmark": "session", "max_duration": 14400}}"#,
+        Some(14400)
+    )]
+    #[case::large_duration(
+        r#"{"spec": {"benchmark": "session", "max_duration": 1000000000001}}"#,
+        Some(1_000_000_000_001)
+    )]
+    #[case::benchmark(r#"{"spec": {"benchmark": "decode", "max_duration": 14400}}"#, None)]
+    #[case::no_duration(r#"{"spec": {"benchmark": "session"}}"#, None)]
+    #[case::text_duration(r#"{"spec": {"benchmark": "session", "max_duration": "4h"}}"#, None)]
+    #[case::zero(r#"{"spec": {"benchmark": "session", "max_duration": 0}}"#, None)]
+    #[case::negative(r#"{"spec": {"benchmark": "session", "max_duration": -5}}"#, None)]
+    #[case::fractional(r#"{"spec": {"benchmark": "session", "max_duration": 1.5}}"#, None)]
+    #[case::overflow(r#"{"spec": {"benchmark": "session", "max_duration": 1e30}}"#, None)]
+    #[case::scalar_spec(r#"{"spec": "session"}"#, None)]
+    #[case::array(r#"[]"#, None)]
+    #[case::unrelated_nul(
+        r#"{"spec": {"benchmark": "session", "max_duration": 60, "x": "\u0000"}}"#,
+        Some(60)
+    )]
+    #[case::unrelated_overflow(
+        r#"{"x": 1e200000, "spec": {"benchmark": "session", "max_duration": 60}}"#,
+        Some(60)
+    )]
+    #[case::fallback_last_key_wins(
+        r#"{"spec": null, "spec": {"benchmark": "\u0000", "benchmark": "session", "max_duration": 5, "max_durati\u006fn": 60, "\u0000": ["ignored"]}}"#,
+        Some(60)
+    )]
+    #[case::fallback_ignores_nested_fields(
+        r#"{"spec": {"benchmark": "session", "x": {"max_duration": 60}}, "x": "\u0000"}"#,
+        None
+    )]
+    #[case::fallback_rejects_invalid_benchmark(
+        r#"{"spec": {"benchmark": "session\u0000", "max_duration": 60}}"#,
+        None
+    )]
+    #[case::not_json("not json", None)]
+    #[tokio::test]
+    async fn the_promote_marks_a_session_with_its_limit(
+        #[case] body: &str,
+        #[case] expected_secs: Option<i64>,
+    ) -> anyhow::Result<()> {
+        let test_db = test_db_or_skip!();
+        let store = SqlTodoStore::new(test_db.db().clone());
+        let job = JobId::try_new("session-mark-job")?;
+        sqlx::query("INSERT INTO queue_tmp (job_id, body) VALUES ($1, $2)")
+            .bind(job.as_str())
+            .bind(body)
+            .execute(test_db.db().pool())
+            .await?;
+        store.promote_avail(&job, ExpiresAt::Never, None).await?;
+        let duration_matches: bool = sqlx::query_scalar(
+            "SELECT extract(epoch FROM session_max_duration) IS NOT DISTINCT FROM $2::bigint FROM queue_jobs \
+             WHERE job_id = $1",
+        )
+        .bind(job.as_str())
+        .bind(expected_secs)
+        .fetch_one(test_db.db().pool())
+        .await?;
+        assert!(duration_matches, "expected duration {expected_secs:?}");
+        Ok(())
+    }
+
+    async fn seed_session(
+        store: &SqlTodoStore,
+        client: &ClientId,
+        job: &JobId,
+        max_duration_secs: i64,
+    ) -> anyhow::Result<()> {
+        let body = serde_json::json!({
+            "job": job,
+            "spec": {"benchmark": "session", "max_duration": max_duration_secs},
+        });
+        store.write_tmp(job, &body).await?;
+        store.promote_avail(job, ExpiresAt::Never, None).await?;
+        store.write_eligible(client, job, ExpiresAt::Never).await
+    }
+
+    const SESSION_PERMISSIONS: [ClientPermission; 2] = [
+        ClientPermission::PerformWork,
+        ClientPermission::HostSessions,
+    ];
+
+    #[tokio::test]
+    async fn a_device_transfer_between_grant_and_confirmation_blocks_delivery() -> anyhow::Result<()>
+    {
+        let test_db = test_db_or_skip!();
+        let db = test_db.db();
+        let store = SqlTodoStore::new(db.clone());
+        let client = ClientId::try_new("session_device")?;
+        let job = JobId::try_new("session-pending-transfer")?;
+        register_client(&test_db, client.clone()).await?;
+        crate::clients::SqlClientStore::new(db.clone())
+            .put_client_permissions(&client, &SESSION_PERMISSIONS.into_iter().collect())
+            .await?;
+        seed_session(&store, &client, &job, 3600).await?;
+        sqlx::query(
+            "INSERT INTO client_owners (client_id, owner_type, owner_id) VALUES ($1, 'org', 'old')",
+        )
+        .bind(client.as_str())
+        .execute(db.pool())
+        .await?;
+        sqlx::query("UPDATE queue_jobs SET session_org_id = 'old' WHERE job_id = $1")
+            .bind(job.as_str())
+            .execute(db.pool())
+            .await?;
+
+        let at = Timestamp::now();
+        let until = at + jiff::SignedDuration::from_mins(5);
+        let outcome = store
+            .claim_for_client(&client, until, 0, &[], None, None, at)
+            .await?;
+        let ClaimOutcome::Granted {
+            lease,
+            session: true,
+            ..
+        } = outcome
+        else {
+            anyhow::bail!("expected a pending session grant, got {outcome:?}");
+        };
+        sqlx::query("UPDATE client_owners SET owner_id = 'new' WHERE client_id = $1")
+            .bind(client.as_str())
+            .execute(db.pool())
+            .await?;
+        assert!(!store.confirm_session_grant(&lease, at).await?);
+        Ok(())
+    }
+
+    /// The session has no deadline and the benchmark has a sooner one, so the
+    /// session wins only on the session tier.
+    #[rstest]
+    #[case::session_host(&SESSION_PERMISSIONS, "session-job")]
+    #[case::perform_work_only(&[ClientPermission::PerformWork], "benchmark-job")]
+    #[case::host_sessions_only(&[ClientPermission::HostSessions], "benchmark-job")]
+    #[tokio::test]
+    async fn a_session_goes_first_and_only_to_a_session_host(
+        #[case] permissions: &[ClientPermission],
+        #[case] expected: &str,
+    ) -> anyhow::Result<()> {
+        let test_db = test_db_or_skip!();
+        let store = SqlTodoStore::new(test_db.db().clone());
+        let client = ClientId::try_new("session_host")?;
+        register_client(&test_db, client.clone()).await?;
+        crate::clients::SqlClientStore::new(test_db.db().clone())
+            .put_client_permissions(&client, &permissions.iter().copied().collect())
+            .await?;
+        let at = now()?;
+        let soon = ExpiresAt::At(to_second(at + jiff::SignedDuration::from_hours(1)));
+        let benchmark = JobId::try_new("benchmark-job")?;
+        seed_artifact_job(&store, &client, &benchmark, "A", "R", soon).await?;
+        seed_session(&store, &client, &JobId::try_new("session-job")?, 3600).await?;
+
+        let outcome = store
+            .claim_for_client(
+                &client,
+                at + jiff::SignedDuration::from_mins(5),
+                3,
+                &[],
+                None,
+                None,
+                at,
+            )
+            .await?;
+        let ClaimOutcome::Granted { lease, .. } = outcome else {
+            anyhow::bail!("expected a grant, got {outcome:?}");
+        };
+        assert_eq!(lease.job_id.as_str(), expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_session_claim_waits_for_a_concurrent_permission_revocation() -> anyhow::Result<()> {
+        let test_db = test_db_or_skip!();
+        let db = test_db.db();
+        let store = SqlTodoStore::new(db.clone());
+        let client = ClientId::try_new("session_revoked")?;
+        let job = JobId::try_new("revoked-session")?;
+        register_client(&test_db, client.clone()).await?;
+        crate::clients::SqlClientStore::new(db.clone())
+            .put_client_permissions(&client, &SESSION_PERMISSIONS.into_iter().collect())
+            .await?;
+        seed_session(&store, &client, &job, 3600).await?;
+
+        let mut revocation = db.begin_read_committed().await?;
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *revocation)
+            .await?;
+        sqlx::query(
+            "UPDATE client_permissions SET body = $2, revision = revision + 1 WHERE client_id = $1",
+        )
+        .bind(client.as_str())
+        .bind(crate::permissions::encode_permissions(
+            &ClientPermissionSet::from_iter([ClientPermission::PerformWork]),
+        )?)
+        .execute(&mut *revocation)
+        .await?;
+
+        let claim = tokio::spawn(async move {
+            let at = now()?;
+            let until = at + jiff::SignedDuration::from_mins(5);
+            store
+                .claim_for_client(&client, until, 0, &[], None, None, at)
+                .await
+        });
+        wait_for_queue_lock(db, pid)
+            .await
+            .context("the claim must wait for the permission update")?;
+        revocation.commit().await?;
+        let outcome = claim.await??;
+        assert!(matches!(outcome, ClaimOutcome::Empty), "{outcome:?}");
+        Ok(())
+    }
+
+    fn ready_report(port: u16) -> anyhow::Result<SessionReadyReport> {
+        Ok(SessionReadyReport {
+            address: "lab-1.tailnet.example".into(),
+            port: std::num::NonZeroU16::new(port).context("a nonzero port")?,
+            login: "session".into(),
+            host_key:
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIN/FMml96KDuI1caEtzsD5DZFUh8YIpNjnxAmJPuqnic"
+                    .into(),
+        })
+    }
+
+    /// The store clears the report if an older server clears the lease.
+    #[tokio::test]
+    async fn a_session_ready_report_follows_the_delivered_lease() -> anyhow::Result<()> {
+        let test_db = test_db_or_skip!();
+        let db = test_db.db();
+        let store = SqlTodoStore::new(db.clone());
+        let host = ClientId::try_new("ready_host")?;
+        let other = ClientId::try_new("ready_other")?;
+        let job = JobId::try_new("ready-session")?;
+        let benchmark = JobId::try_new("ready-benchmark")?;
+        for client in [&host, &other] {
+            register_client(&test_db, client.clone()).await?;
+            crate::clients::SqlClientStore::new(db.clone())
+                .put_client_permissions(client, &SESSION_PERMISSIONS.into_iter().collect())
+                .await?;
+        }
+        seed_session(&store, &host, &job, 3600).await?;
+        let first = ready_report(42022)?;
+        let second = ready_report(42023)?;
+        let report = |client: &ClientId, report: &SessionReadyReport| {
+            let (store, job, client, report) = (&store, &job, client.clone(), report.clone());
+            async move { store.report_session_ready(job, &client, &report).await }
+        };
+
+        assert_eq!(
+            store.session_queue_state(&job).await?,
+            SessionQueueState::Waiting
+        );
+        assert_eq!(
+            report(&host, &first).await?,
+            SessionReadyResult::NotFound,
+            "no lease"
+        );
+
+        let at = Timestamp::now();
+        let until = at + jiff::SignedDuration::from_mins(5);
+        let outcome = store
+            .claim_for_client(&host, until, 0, &[], None, None, at)
+            .await?;
+        let ClaimOutcome::Granted {
+            lease,
+            session: true,
+            ..
+        } = outcome
+        else {
+            anyhow::bail!("expected a pending session grant, got {outcome:?}");
+        };
+        assert_eq!(
+            report(&host, &first).await?,
+            SessionReadyResult::NotFound,
+            "pending grant"
+        );
+        assert_eq!(
+            store.session_queue_state(&job).await?,
+            SessionQueueState::Waiting
+        );
+        assert!(store.confirm_session_grant(&lease, at).await?);
+        assert!(matches!(
+            store.session_queue_state(&job).await?,
+            SessionQueueState::Leased {
+                leased_at: Some(_),
+                ready: None
+            }
+        ));
+
+        assert_eq!(
+            report(&other, &first).await?,
+            SessionReadyResult::WrongClient
+        );
+        assert_eq!(report(&host, &first).await?, SessionReadyResult::Stored);
+        assert_eq!(
+            report(&host, &second).await?,
+            SessionReadyResult::Stored,
+            "a retry"
+        );
+        let SessionQueueState::Leased { ready, .. } = store.session_queue_state(&job).await? else {
+            anyhow::bail!("expected a live lease");
+        };
+        assert_eq!(
+            ready,
+            Some(second.clone()),
+            "the later report replaces the first"
+        );
+
+        // An older build recycles the lease without knowing the report.
+        sqlx::query(
+            "UPDATE queue_jobs SET leased_by = NULL, lease_expiry = NULL WHERE job_id = $1",
+        )
+        .bind(job.as_str())
+        .execute(db.pool())
+        .await?;
+        let cleared: bool =
+            sqlx::query_scalar("SELECT session_ready IS NULL FROM queue_jobs WHERE job_id = $1")
+                .bind(job.as_str())
+                .fetch_one(db.pool())
+                .await?;
+        assert!(cleared, "the report ends with the lease");
+        assert_eq!(
+            store.session_queue_state(&job).await?,
+            SessionQueueState::Waiting
+        );
+        sqlx::query("UPDATE queue_jobs SET expires_at = clock_timestamp() - interval '1 minute' WHERE job_id = $1")
+            .bind(job.as_str())
+            .execute(db.pool())
+            .await?;
+        assert_eq!(
+            store.session_queue_state(&job).await?,
+            SessionQueueState::Lapsed,
+            "the unclaimed job's wait expired"
+        );
+
+        // A delivered lease past its hard limit, then lapsed.
+        sqlx::query(
+            "UPDATE queue_jobs SET leased_by = $2, lease_expiry = clock_timestamp() + interval '5 minutes', \
+             leased_at = clock_timestamp() - interval '2 hours' WHERE job_id = $1",
+        )
+        .bind(job.as_str())
+        .bind(host.as_str())
+        .execute(db.pool())
+        .await?;
+        assert_eq!(
+            report(&host, &first).await?,
+            SessionReadyResult::PastSessionLimit
+        );
+        assert_eq!(
+            store.session_queue_state(&job).await?,
+            SessionQueueState::Lapsed,
+            "the hard deadline passed with time left on the lease"
+        );
+        sqlx::query("UPDATE queue_jobs SET lease_expiry = clock_timestamp() - interval '1 minute' WHERE job_id = $1")
+            .bind(job.as_str())
+            .execute(db.pool())
+            .await?;
+        assert_eq!(
+            store.session_queue_state(&job).await?,
+            SessionQueueState::Lapsed
+        );
+        assert_eq!(
+            report(&host, &first).await?,
+            SessionReadyResult::NotFound,
+            "lapsed"
+        );
+        assert_eq!(
+            report(&other, &first).await?,
+            SessionReadyResult::NotFound,
+            "lapsed elsewhere"
+        );
+
+        // The lease of a benchmark job carries no report.
+        seed_artifact_job(&store, &other, &benchmark, "A", "R", ExpiresAt::Never).await?;
+        let outcome = store
+            .claim_for_client(&other, until, 0, &[], None, None, at)
+            .await?;
+        anyhow::ensure!(
+            matches!(&outcome, ClaimOutcome::Granted { lease, .. } if lease.job_id == benchmark),
+            "expected the benchmark, got {outcome:?}"
+        );
+        assert_eq!(
+            store
+                .report_session_ready(&benchmark, &other, &first)
+                .await?,
+            SessionReadyResult::NotSession
+        );
+
+        sqlx::query("DELETE FROM queue_jobs WHERE job_id = $1")
+            .bind(job.as_str())
+            .execute(db.pool())
+            .await?;
+        assert_eq!(
+            store.session_queue_state(&job).await?,
+            SessionQueueState::Gone
+        );
+        Ok(())
+    }
+
+    async fn wait_for_queue_lock(db: &SqlDatabase, pid: i32) -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE $1 = ANY (pg_blocking_pids(pid)))",
+                )
+                .bind(pid)
+                .fetch_one(db.pool())
+                .await?;
+                if waiting {
+                    return anyhow::Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn session_retirement_waits_for_a_renewal_of_the_listed_lease() -> anyhow::Result<()> {
+        let test_db = test_db_or_skip!();
+        let db = test_db.db();
+        let store = SqlTodoStore::new(db.clone());
+        let client = ClientId::try_new("session_renewing")?;
+        let job = JobId::try_new("renewing-session")?;
+        register_client(&test_db, client.clone()).await?;
+        seed_session(&store, &client, &job, 3600).await?;
+        let expired = to_second(Timestamp::now() - jiff::SignedDuration::from_mins(1));
+        store
+            .claim_job(&job, ExpiresAt::Never, &client, expired)
+            .await?;
+        let lease = store
+            .leases_for_client(&client)
+            .await?
+            .pop()
+            .context("session lease")?;
+        assert_eq!(
+            store
+                .recycle_lease(&job, ExpiresAt::Never, &client, expired)
+                .await?,
+            RecycleResult::RetiringSession
+        );
+
+        // Model a renewal that acquired its row lock before the old expiry
+        // and whose commit is still pending when maintenance sees that expiry.
+        let mut renewal = db.begin_read_committed().await?;
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *renewal)
+            .await?;
+        sqlx::query("UPDATE queue_jobs SET lease_expiry = clock_timestamp() + interval '1 hour' WHERE job_id = $1")
+            .bind(job.as_str())
+            .execute(&mut *renewal)
+            .await?;
+        let check = tokio::spawn(async move { store.get_lapsed_session_lease(&lease).await });
+        wait_for_queue_lock(db, pid)
+            .await
+            .context("retirement must wait for the renewal")?;
+        renewal.commit().await?;
+        assert!(check.await??.is_none());
+        Ok(())
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum SessionLoss {
+        /// The lease lapses, and the next claim settles it.
+        Lapsed,
+        /// The holder claims again while it holds the lease.
+        HandedBack,
+    }
+
+    /// A session job retires at its first lost lease, whatever the configured
+    /// limit, including zero.
+    #[rstest]
+    #[tokio::test]
+    async fn a_session_retires_at_its_first_lost_lease(
+        #[values(SessionLoss::Lapsed, SessionLoss::HandedBack)] loss: SessionLoss,
+        #[values(0, 3)] lost_lease_limit: usize,
+    ) -> anyhow::Result<()> {
+        let test_db = test_db_or_skip!();
+        let store = SqlTodoStore::new(test_db.db().clone());
+        let client = ClientId::try_new("session_loser")?;
+        register_client(&test_db, client.clone()).await?;
+        crate::clients::SqlClientStore::new(test_db.db().clone())
+            .put_client_permissions(&client, &SESSION_PERMISSIONS.into_iter().collect())
+            .await?;
+        let job = JobId::try_new("lost-session")?;
+        seed_session(&store, &client, &job, 3600).await?;
+        let at = Timestamp::now();
+        let until = at + jiff::SignedDuration::from_mins(5);
+        let outcome = store
+            .claim_for_client(&client, until, lost_lease_limit, &[], None, None, at)
+            .await?;
+        let ClaimOutcome::Granted { lease, .. } = outcome else {
+            anyhow::bail!("expected a grant, got {outcome:?}");
+        };
+        assert!(store.confirm_session_grant(&lease, at).await?);
+
+        match loss {
+            SessionLoss::Lapsed => {
+                assert_eq!(
+                    store
+                        .recycle_lease(&job, lease.expires_at, &client, lease.lease_expiry)
+                        .await?,
+                    RecycleResult::RetiringSession
+                );
+                let later = Timestamp::now();
+                let outcome = store
+                    .claim_for_client(
+                        &client,
+                        later + jiff::SignedDuration::from_mins(5),
+                        lost_lease_limit,
+                        &[],
+                        None,
+                        None,
+                        later,
+                    )
+                    .await?;
+                assert!(
+                    matches!(outcome, ClaimOutcome::SettlementRequired),
+                    "{outcome:?}"
+                );
+                // The job stays leased for the settlement to retire it.
+                assert_eq!(store.leases_for_client(&client).await?.len(), 1);
+            }
+            SessionLoss::HandedBack => {
+                let outcome = store
+                    .claim_for_client(&client, until, lost_lease_limit, &[], None, None, at)
+                    .await?;
+                let ClaimOutcome::CheckHeldLease { lease, .. } = outcome else {
+                    anyhow::bail!("expected a held-lease check, got {outcome:?}");
+                };
+                let outcome = store
+                    .claim_for_client(
+                        &client,
+                        until,
+                        lost_lease_limit,
+                        &[],
+                        Some(&lease),
+                        None,
+                        at,
+                    )
+                    .await?;
+                assert!(
+                    matches!(outcome, ClaimOutcome::Withheld { limit: 1, .. }),
+                    "{outcome:?}"
+                );
+            }
+        }
+        assert_eq!(store.list_lost_leases(&job).await?.len(), 1);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::benchmark(
+        LeaseKind::Benchmark,
+        120,
+        true,
+        RenewLeaseResult::Renewed(ExpiresAt::Never)
+    )]
+    #[case::pending(LeaseKind::PendingSession, 0, true, RenewLeaseResult::NotFound)]
+    #[case::before_limit(
+        LeaseKind::DeliveredSession,
+        0,
+        true,
+        RenewLeaseResult::RenewedSession(ExpiresAt::Never)
+    )]
+    #[case::past_limit(
+        LeaseKind::DeliveredSession,
+        120,
+        true,
+        RenewLeaseResult::PastSessionLimit
+    )]
+    #[case::missing_start(
+        LeaseKind::DeliveredSession,
+        120,
+        false,
+        RenewLeaseResult::RenewedSession(ExpiresAt::Never)
+    )]
+    #[tokio::test]
+    async fn settlement_lists_lease_kind_and_renewal_checks_the_session_start(
+        #[case] kind: LeaseKind,
+        #[case] minutes_since_start: i64,
+        #[case] has_start: bool,
+        #[case] expected: RenewLeaseResult,
+    ) -> anyhow::Result<()> {
+        let test_db = test_db_or_skip!();
+        let store = SqlTodoStore::new(test_db.db().clone());
+        let client = ClientId::try_new("session_status")?;
+        register_client(&test_db, client.clone()).await?;
+        let job = JobId::try_new("status-job")?;
+        if kind == LeaseKind::Benchmark {
+            seed_artifact_job(&store, &client, &job, "A", "R", ExpiresAt::Never).await?;
+        } else {
+            crate::clients::SqlClientStore::new(test_db.db().clone())
+                .put_client_permissions(&client, &SESSION_PERMISSIONS.into_iter().collect())
+                .await?;
+            seed_session(&store, &client, &job, 3600).await?;
+        }
+
+        let current_time = Timestamp::now();
+        let at = to_second(current_time) - jiff::SignedDuration::from_mins(minutes_since_start)
+            + jiff::SignedDuration::from_millis(900);
+        let outcome = store
+            .claim_for_client(
+                &client,
+                current_time + jiff::SignedDuration::from_hours(3),
+                3,
+                &[],
+                None,
+                None,
+                at,
+            )
+            .await?;
+        let ClaimOutcome::Granted { lease, .. } = outcome else {
+            anyhow::bail!("expected a grant, got {outcome:?}");
+        };
+        if kind == LeaseKind::DeliveredSession {
+            assert!(store.confirm_session_grant(&lease, at).await?);
+            assert_eq!(leased_at(&test_db, &job).await?, Some(at));
+        }
+        if !has_start {
+            sqlx::query("UPDATE queue_jobs SET leased_at = NULL WHERE job_id = $1")
+                .bind(job.as_str())
+                .execute(test_db.db().pool())
+                .await?;
+        }
+
+        let body_reads = store.queue_body_reads();
+        for client_scope in [None, Some(&client)] {
+            let entries = store.leases_for_settlement(client_scope).await?;
+            let [entry] = entries.as_slice() else {
+                anyhow::bail!("expected one lease, got {entries:?}");
+            };
+            assert_eq!(entry.lease, lease);
+            assert_eq!(entry.kind, kind);
+        }
+        assert_eq!(store.queue_body_reads(), body_reads);
+        assert_eq!(
+            store
+                .renew_lease(
+                    &job,
+                    &client,
+                    current_time + jiff::SignedDuration::from_hours(4),
+                    LeaseRenewal::Heartbeat,
+                )
+                .await?,
+            expected,
+        );
+        Ok(())
+    }
+
+    /// Reclaim refuses a queued session that has no lease.
+    #[tokio::test]
+    async fn a_reclaim_does_not_grant_a_session() -> anyhow::Result<()> {
+        let test_db = test_db_or_skip!();
+        let store = SqlTodoStore::new(test_db.db().clone());
+        let client = ClientId::try_new("session_reclaimer")?;
+        register_client(&test_db, client.clone()).await?;
+        let job = JobId::try_new("unleased-session")?;
+        seed_session(&store, &client, &job, 3600).await?;
+        let at = now()?;
+        let outcome = store
+            .reclaim_for_client(
+                &job,
+                &client,
+                at + jiff::SignedDuration::from_mins(5),
+                3,
+                at,
+            )
+            .await?;
+        assert!(matches!(outcome, ReclaimOutcome::Refused), "{outcome:?}");
+        assert!(store.leases_for_client(&client).await?.is_empty());
         Ok(())
     }
 }

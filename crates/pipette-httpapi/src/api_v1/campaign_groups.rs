@@ -17,7 +17,7 @@ use jiff::Timestamp;
 use strum::IntoEnumIterator as _;
 
 use pipette_core::campaign::{Campaign, CampaignGroup, CampaignOwner, GroupPolicyState};
-use pipette_pipeline::campaign_admin::REPLACE_ATTEMPTS;
+use pipette_pipeline::campaign_admin::{self, REPLACE_ATTEMPTS};
 use pipette_pipeline::group_policies::{self, Evaluation, Hold, Pass};
 use pipette_pipeline::model_params::ModelParamTable;
 use pipette_pipeline::org_catalog::load_server_catalog;
@@ -373,6 +373,8 @@ async fn joinable(
 ) -> Result<(), AppError> {
     let campaign = require(state, &campaign_id).await?;
     authority.require_run(&campaign)?;
+    // A session campaign joins no group, so no policy files a session again.
+    campaign_admin::require_not_session(&campaign)?;
     if campaign.owner == group.owner {
         return Ok(());
     }

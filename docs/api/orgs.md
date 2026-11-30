@@ -31,22 +31,21 @@ also administers what the holder's organization owns, under
 | Grant | Opens |
 |---|---|
 | `read_orgs` | Every `GET` of this tag, except the audit log. The device inventory, filed under Devices, is the next row |
-| `read_orgs` + `read_clients` | [`GET /api/v1/orgs/{org_id}/clients`](devices/list_org_clients.md), which returns whole client records, `GET /api/v1/clients?org_id=` ([`GET /api/v1/clients`](devices/list_clients.md)) and the device highlights of [`GET /api/v1/orgs/{org_id}/overview`](orgs/get_org_overview.md) |
+| `read_clients` | Read the caller's own organization's device inventory through [`GET /api/v1/orgs/{org_id}/clients`](devices/list_org_clients.md) or the [`org_id` filter on `GET /api/v1/clients`](devices/list_clients.md). With `read_any_orgs`, read any organization's inventory. The [organization overview](orgs/get_org_overview.md) also requires `read_orgs` and includes device highlights for callers with `read_clients`. |
 | `manage_orgs` | Every write of this tag except creating an organization, and the membership route `PUT /api/v1/users/{user_id}/org`, plus the organization's audit log ([`GET /api/v1/orgs/{org_id}/audit`](orgs/list_org_audit.md)). Implies `read_orgs`, since administering a roster means reading it back |
 | `manage_any_orgs` | The same for every organization, plus `POST /api/v1/orgs` and [`GET /api/v1/audit`](orgs/list_audit.md) |
 
-**None is in the `org_member` permission group**: who exists and who belongs
-where is an administrative question about other people. `org_admin` carries
+The `org_member` permission group includes `read_clients` for device access.
+Roster access is administrative. `org_admin` carries
 `read_orgs` and `manage_orgs`, bounded by membership, and `server_admin`
 carries `manage_any_orgs`, which implies the rest. An operator who needs
 read-only roster access is granted `read_orgs` by name.
 
-`read_orgs` is its own name rather than a fold into `read_clients`, because the
-two answer different questions and one is far narrower: a roster says who exists
-and who belongs where, not what any device is or does. That narrowness is a
-promise the routes have to keep, which is why the routes returning device
-records (`GET /api/v1/orgs/{org_id}/clients`, the `org_id` filter on `GET /api/v1/clients` and the
-device highlights of `GET /api/v1/orgs/{org_id}/overview`) require a fleet grant as well.
+`read_orgs` gives the caller access to its organization's roster. `read_clients`
+gives the caller access to device records. Only organizations can own devices.
+An organization inventory returns device records and their ownership. The caller
+can read its own organization's inventory with `read_clients`. The caller also
+needs `read_any_orgs` to read another organization's inventory.
 
 **Every route takes an active user.** An organization is not a principal: it
 holds no key and authenticates nothing, so there is no client-side surface here
@@ -172,6 +171,10 @@ name, the new name, and the scope. A rename that merges two entries adds a
 `catalog_merge` event in its place. This event records the stored old name,
 the name of the target entry, the scope, and the keys of the moved and the
 skipped members.
+
+The server records `session_requested` when it files a session,
+`session_started` when a device claims it, and `session_ended` when it ends.
+See [the session history](sessions.md#the-session-history).
 
 Each revision that `queue-maintenance` files for the policies of a
 [campaign group](campaign-groups.md) adds a `group_policy` event. This event

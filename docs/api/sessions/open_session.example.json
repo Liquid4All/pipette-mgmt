@@ -1,0 +1,6 @@
+{
+  "client_id": "ev1_8f14e45fceea167a5a36dedd4bea2543",
+  "max_duration": 7200,
+  "image": "nvidia/cuda:12.6.3-runtime-ubuntu24.04",
+  "ssh_public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIN/FMml96KDuI1caEtzsD5DZFUh8YIpNjnxAmJPuqnic me@laptop"
+}

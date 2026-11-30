@@ -38,6 +38,10 @@ pub enum AppError {
     RateLimited(String, Duration),
     #[error("Bad Gateway: {0}")]
     BadGateway(String),
+    /// The server's config turns the route off. The message names the setting
+    /// and holds no storage detail, so the caller sees it.
+    #[error("Service Unavailable: {0}")]
+    ServiceUnavailable(String),
     #[error("Internal: {0}")]
     Internal(String),
     /// A `500` after a write that can have landed. `message` names the records
@@ -62,7 +66,7 @@ impl AppError {
         if self.status().is_server_error() {
             return match self {
                 Self::BadGateway(_) => "upstream request failed",
-                Self::Unconfirmed { message, .. } => message,
+                Self::Unconfirmed { message, .. } | Self::ServiceUnavailable(message) => message,
                 Self::BadRequest(_)
                 | Self::Unauthorized(_)
                 | Self::Forbidden(_)
@@ -97,15 +101,18 @@ impl AppError {
             | Self::TooManyRequests(msg)
             | Self::RateLimited(msg, _)
             | Self::BadGateway(msg)
+            | Self::ServiceUnavailable(msg)
             | Self::Internal(msg)
             | Self::Unconfirmed { message: msg, .. } => msg,
         }
     }
 
-    /// The log-level policy: any `5xx` but the upstream `502` is our fault, an
-    /// `error!`. Here because a batch item reports failure inside a `200` too.
+    /// Treat `5xx` responses as service faults, with exceptions for upstream
+    /// `502` and config-disabled `503`. Batch items use this policy inside a
+    /// `200` response.
     pub fn is_service_fault(&self) -> bool {
-        self.status().is_server_error() && !matches!(self, Self::BadGateway(_))
+        self.status().is_server_error()
+            && !matches!(self, Self::BadGateway(_) | Self::ServiceUnavailable(_))
     }
 
     pub fn status(&self) -> StatusCode {
@@ -121,6 +128,7 @@ impl AppError {
             Self::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
             Self::TooManyRequests(_) | Self::RateLimited(..) => StatusCode::TOO_MANY_REQUESTS,
             Self::BadGateway(_) => StatusCode::BAD_GATEWAY,
+            Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal(_) | Self::Unconfirmed { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -130,8 +138,9 @@ impl AppError {
         let status = self.status();
         if self.is_service_fault() {
             tracing::error!(status = status.as_u16(), error = %self, "request failed");
-        } else if status.is_server_error() {
-            // A `502` is an unhealthy upstream, recoverable off-box.
+        } else if matches!(self, Self::BadGateway(_)) {
+            // A `502` is an unhealthy upstream, recoverable off-box. The route
+            // that answers a `503` logs its own refusal.
             tracing::warn!(status = status.as_u16(), error = %self, "upstream request failed");
         }
     }
@@ -281,6 +290,7 @@ impl From<pipette_pipeline::campaign_admin::CampaignAdminError> for AppError {
             CampaignAdminError::Edit(e) if e.is_caller_fault() => AppError::BadRequest(message),
             CampaignAdminError::Edit(e) => AppError::internal(anyhow::Error::new(e)),
             CampaignAdminError::NoPlan(_)
+            | CampaignAdminError::SessionCampaign(_)
             | CampaignAdminError::Archived(_)
             | CampaignAdminError::Locked { .. }
             | CampaignAdminError::LockedArchive(_)
@@ -562,6 +572,11 @@ mod tests {
         AppError::BadGateway(SECRET.into()),
         StatusCode::BAD_GATEWAY,
         "upstream request failed"
+    )]
+    #[case::disabled_route_verbatim(
+        AppError::ServiceUnavailable("session filing is disabled".into()),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "session filing is disabled"
     )]
     #[case::client_error_verbatim(
         AppError::NotFound("job not found".into()),

@@ -1,6 +1,7 @@
 // Who is signed in, and what the frame draws for them: the account as
 // `GET /api/v1/users/me` resolves it, and the other organizations the tree lists.
 
+import { readsRoster } from "./accounts";
 import { ApiError, me, onUnauthorized, org, orgs, revokeKey } from "./api";
 import {
   CLERK_RETURN, endClerkSession, loadClerk, oweSignOut, owesSignOut, settings as clerkSettings, signOutFailed,
@@ -136,6 +137,11 @@ class Session {
   lapsed(signer: { key_id: string }) {
     if (signer.key_id !== this.identity?.key_id) return;
     this.error = LAPSED;
+  }
+
+  /** Whether the reader reads some roster, so the organization pages are open to it. */
+  get readsRoster(): boolean {
+    return !!this.account && readsRoster(this.account);
   }
 
   /** The organizations the reader holds already: its own, and the others the tree lists. */

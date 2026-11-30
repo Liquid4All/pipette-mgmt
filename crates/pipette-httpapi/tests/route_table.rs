@@ -174,6 +174,11 @@ fn signed_routes() -> Vec<(&'static str, String)> {
         ("POST", "/api/v1/model-params".into()),
         ("PUT", format!("/api/v1/model-params/{MODEL_KEY}")),
         ("DELETE", format!("/api/v1/model-params/{MODEL_KEY}")),
+        // Sessions.
+        ("GET", "/api/v1/sessions".into()),
+        ("POST", "/api/v1/sessions".into()),
+        ("GET", format!("/api/v1/sessions/{PLAN}")),
+        ("POST", format!("/api/v1/sessions/{PLAN}/cancel")),
         // Campaigns.
         ("GET", "/api/v1/campaigns".into()),
         ("POST", "/api/v1/campaigns".into()),
@@ -250,6 +255,7 @@ fn signed_routes() -> Vec<(&'static str, String)> {
         ("POST", format!("/api/v1/plans/{PLAN}/cancel")),
         ("PUT", format!("/plans/{JOB}/heartbeat")),
         ("POST", format!("/plans/{JOB}/reclaim")),
+        ("PUT", format!("/plans/{JOB}/ready")),
     ]
 }
 
@@ -319,6 +325,7 @@ const HUMAN_ONLY_ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/v1/model-params"),
     ("PUT", "/api/v1/model-params/{}"),
     ("DELETE", "/api/v1/model-params/{}"),
+    ("POST", "/api/v1/sessions"),
 ];
 
 const READ_CAMPAIGN: &str =
@@ -327,6 +334,9 @@ const ADMINISTER_CAMPAIGN: &str =
     "campaigns need submit_plans to own one, or manage_orgs to administer your organization's";
 const EDIT_ORG_CATALOG: &str =
     "changing an organization's descriptor catalog needs edit_catalog or edit_any_catalog";
+const READ_SESSION: &str = "reading a session needs open_sessions for your own, or read_plans";
+const CANCEL_SESSION: &str =
+    "cancelling a session needs open_sessions for your own, or cancel_any_sessions";
 
 /// Every `403` an account holding nothing is answered, by its text, with each
 /// path parameter as `{}`: the gate each user route declares in `router.rs`,
@@ -359,8 +369,10 @@ const REFUSALS: &[(&str, &[(&str, &str)])] = &[
             ("GET", "/api/v1/clients/capabilities"),
             ("GET", "/api/v1/clients/{}"),
             ("GET", "/api/v1/clients/{}/owners"),
+            ("GET", "/api/v1/orgs/{}/clients"),
             ("GET", "/api/v1/descriptor-catalog/import-runs"),
             ("GET", "/api/v1/descriptor-catalog/devices/{}"),
+            ("GET", "/api/v1/sessions"),
         ],
     ),
     (
@@ -388,7 +400,6 @@ const REFUSALS: &[(&str, &[(&str, &str)])] = &[
             ("GET", "/api/v1/orgs/{}"),
             ("GET", "/api/v1/orgs/{}/users"),
             ("GET", "/api/v1/orgs/{}/overview"),
-            ("GET", "/api/v1/orgs/{}/clients"),
         ],
     ),
     (
@@ -461,6 +472,12 @@ const REFUSALS: &[(&str, &[(&str, &str)])] = &[
         "user lacks the read_any_plans permission",
         &[("GET", "/api/v1/model-params")],
     ),
+    (
+        "user lacks the open_sessions permission",
+        &[("POST", "/api/v1/sessions")],
+    ),
+    (READ_SESSION, &[("GET", "/api/v1/sessions/{}")]),
+    (CANCEL_SESSION, &[("POST", "/api/v1/sessions/{}/cancel")]),
     (
         "user lacks the submit_plans permission",
         &[
@@ -672,9 +689,10 @@ async fn every_gate_requires_what_it_is_listed_with() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The compound gates in `router.rs` list the names their refusals say: either
-/// one opens a campaign route, and an organization's devices take both. The
-/// ids name nothing, so an admitted caller is answered by the handler's lookup.
+/// The campaign routes accept either permission in their respective gates.
+/// The policy preview route requires both permissions. Refusals name the missing
+/// permissions. After the gate admits the caller, the handlers return `404`
+/// for the test campaign and group IDs.
 #[rstest]
 #[case::any_of_by_its_first("GET", "/api/v1/campaigns", &[UserPermission::ReadPlans], StatusCode::OK, None)]
 #[case::any_of_by_its_second("GET", "/api/v1/campaigns", &[UserPermission::ManageOrgs], StatusCode::OK, None)]
@@ -694,22 +712,22 @@ async fn every_gate_requires_what_it_is_listed_with() -> anyhow::Result<()> {
 )]
 #[case::all_of_lacking_its_second(
     "GET",
-    "/api/v1/orgs/org_0195c3e2a4f37b8c/clients",
-    &[UserPermission::ReadOrgs],
+    "/api/v1/campaign-groups/group_0195c3e2a4f37b8c/policy-preview",
+    &[UserPermission::ReadPlans],
     StatusCode::FORBIDDEN,
     Some("user lacks the read_clients permission")
 )]
 #[case::all_of_lacking_its_first(
     "GET",
-    "/api/v1/orgs/org_0195c3e2a4f37b8c/clients",
+    "/api/v1/campaign-groups/group_0195c3e2a4f37b8c/policy-preview",
     &[UserPermission::ReadClients],
     StatusCode::FORBIDDEN,
-    Some("user lacks the read_orgs permission")
+    Some("user lacks the read_plans permission")
 )]
 #[case::all_of_holding_both(
     "GET",
-    "/api/v1/orgs/org_0195c3e2a4f37b8c/clients",
-    &[UserPermission::ReadOrgs, UserPermission::ReadClients],
+    "/api/v1/campaign-groups/group_0195c3e2a4f37b8c/policy-preview",
+    &[UserPermission::ReadPlans, UserPermission::ReadClients],
     StatusCode::NOT_FOUND,
     None
 )]
@@ -904,6 +922,9 @@ async fn a_method_a_path_does_not_register_is_a_405_before_authentication() -> a
         ("POST", format!("/plans/{JOB}/heartbeat")),
         ("GET", format!("/plans/{JOB}/reclaim")),
         ("PUT", format!("/plans/{JOB}/reclaim")),
+        ("POST", format!("/plans/{JOB}/ready")),
+        ("PUT", format!("/api/v1/sessions/{PLAN}")),
+        ("GET", format!("/api/v1/sessions/{PLAN}/cancel")),
     ];
     let mut answered = Vec::new();
     for (method, uri) in unanswered {
@@ -949,6 +970,7 @@ const BODYLESS_WRITES: &[(&str, &str)] = &[
     ("POST", "/api/v1/clients/{}/approve"),
     ("POST", "/api/v1/clients/{}/reject"),
     ("POST", "/api/v1/plans/{}/cancel"),
+    ("POST", "/api/v1/sessions/{}/cancel"),
 ];
 
 /// The writes that take a plan document and nothing else.

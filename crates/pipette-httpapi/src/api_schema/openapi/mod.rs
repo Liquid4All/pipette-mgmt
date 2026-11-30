@@ -402,12 +402,13 @@ held what was asked, so a retry is safe.\n\n\
 operation with that `operationId`, where `<tag>` is `users` (Users), `orgs` (Organizations), \
 `devices` (Devices), `model-params` (Model parameters), \
 `descriptor-catalog` (Descriptor catalog), `campaigns` (Campaigns), \
-`campaign-groups` (Campaign groups), `plans` (Plans), `vault` (Vault) or `document` (API description). `#tag/document`, the tag of this \
+`campaign-groups` (Campaign groups), `plans` (Plans), `sessions` (Sessions), `vault` (Vault) or `document` (API description). `#tag/document`, the tag of this \
 document's own route, points to these shared rules.";
 
 const ERROR_DESCRIPTION: &str = "An error. A `4xx` says what the caller got wrong and is safe \
 to show a user; a `5xx` is a fixed string, `\"internal server error\"` (`500`) or \
-`\"upstream request failed\"` (`502`), with no detail of the failure.";
+`\"upstream request failed\"` (`502`), with no detail of the failure. A `503` names the \
+setting that turns the route off.";
 
 /// The errors an operation lists besides `default`: each status, its
 /// component's name, and what it means.
@@ -466,6 +467,11 @@ const ERRORS: &[(u16, &str, &str)] = &[
         502,
         "BadGateway",
         "An upstream failed: HuggingFace during an import, or pipette-duckdb.",
+    ),
+    (
+        503,
+        "ServiceUnavailable",
+        "The server's config turns the route off. The message names the setting.",
     ),
 ];
 
@@ -557,6 +563,7 @@ enum Tag {
     Campaigns,
     CampaignGroups,
     Plans,
+    Sessions,
     Vault,
     Document,
 }
@@ -572,6 +579,7 @@ impl Tag {
             Self::Campaigns => "Campaigns",
             Self::CampaignGroups => "Campaign groups",
             Self::Plans => "Plans",
+            Self::Sessions => "Sessions",
             Self::Vault => "Vault",
             Self::Document => "API description",
         }
@@ -588,6 +596,7 @@ impl Tag {
             Self::Campaigns => "campaigns",
             Self::CampaignGroups => "campaign-groups",
             Self::Plans => "plans",
+            Self::Sessions => "sessions",
             Self::Vault => "vault",
             Self::Document => "document",
         }

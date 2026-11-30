@@ -11,4 +11,3 @@ in retiring a stolen key
 | Status | When |
 |--------|------|
 | 200 | The keys, oldest first |
-| 403 | The caller does not hold `manage_orgs` |
