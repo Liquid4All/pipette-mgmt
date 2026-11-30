@@ -120,7 +120,7 @@ Credentials stay out of the file, with one exception:
 | [`reindex`](#pipette-mgmt-reindex) | Rebuild the reverse tag index |
 | [`flag-reindex`](#pipette-mgmt-flag-reindex) | Force an eligible-index rebuild |
 | [`unlock`](#pipette-mgmt-unlock) | Inspect or clear the storage mutate lock |
-| [`db`](#pipette-mgmt-db-migrate---to-version---dry-run-and-db-check) | The `[database]` schema, and record copies to and from it |
+| [`db`](#pipette-mgmt-db-migrate---to-version---dry-run-and-db-check) | The `[database]` schema |
 | [`audit`](#pipette-mgmt-audit-listprune) | Read the audit log, and prune it past its retention |
 | [`openapi`](#pipette-mgmt-openapi---site-dir) | Print the OpenAPI document, or write the API reference page |
 
@@ -211,7 +211,7 @@ It prints a summary line naming each disposition and exits non-zero if any job
 failed. `score` is a visible alias, so an existing cron keeps working.
 
 A failure submission gets one warehouse row per metric its job intended to
-measure, with a null `value` ([storage.md §5](storage.md#failure-rows)). Rows
+measure, with a null `value` ([warehouse.md](warehouse.md#failure-rows)). Rows
 copy the submitted `model_name` and `model_quant` for every runtime; nothing
 derives them from a repo id.
 
@@ -227,7 +227,7 @@ rows with `fix-model-param`.
 Models are tallied under their normalized model key and counted in warehouse
 rows, as `models unresolved` counts them. The pass still succeeds: an unknown
 model falls back to the client's counts
-([storage.md §5](storage.md#model-parameter-table)). The fix is the
+([warehouse.md](warehouse.md#model-parameter-table)). The fix is the
 [models repair loop](#models-unresolved-the-audit-after-scoring).
 
 ### `pipette-mgmt score-eval`
@@ -392,7 +392,7 @@ deployed file held, so this is for a batch of new models.
 
 Re-canonicalizes the warehouse's eight opaque JSON columns and recomputes each
 one's `_sha256` by the rules the ingest path applies
-([storage.md § model_flags / runtime_flags](storage.md#model_flags--runtime_flags)).
+([warehouse.md](warehouse.md#model_flags--runtime_flags)).
 Use it after a canonicalization change, or to backfill a hash column a row
 predates. It shares the [`fix-*` behaviour](#pipette-mgmt-fix-model-param).
 
@@ -427,7 +427,7 @@ submissions, so the next passes score them again after a scorer fix. Jobs are
 found from the warehouse rows that carry the `benchmark_id`. Each copy keeps
 the original `client_id` and `requested_*_flags`, gets a fresh `job_id` and
 `submitted_at = now`, names the job it copies in `rescored_from`, and keeps the
-device run's time in [`run_submitted_at`](storage.md#run_submitted_at). The
+device run's time in [`run_submitted_at`](warehouse.md#run_submitted_at). The
 original's archive and rows stay. A job whose processed body is gone, does not
 parse, or is a failure is skipped with a `warn`, and the summary counts each
 reason. A live run holds the [mutate lock](#concurrency).
@@ -493,7 +493,7 @@ count as an incomplete vocabulary.
 ### `pipette-mgmt clients tag add|remove|list`
 
 Tags are assigned here, never by a client
-([authentication.md §7](authentication.md#7-client-tags)). A job matches one as
+([Device administration: Client tags](api/devices.md#client-tags)). A job matches one as
 a `tag:<tag>` flag, so `add` and `remove` flag the client for an eligible-index
 rebuild, as [`flag-reindex`](#pipette-mgmt-flag-reindex) does: it takes no work
 until the next `queue-maintenance` run and drops any job it holds. Tag a client
@@ -508,11 +508,11 @@ them here, or an account holding `manage_clients` does over HTTP
 never sets its own.
 
 The names are in [authentication.md §5.2](authentication.md#52-the-vocabulary).
-Each belongs to one principal kind, and a client holds only the client names
-(`submit_results`, `perform_work`). `add`, `set` and `clients approve
---permission` refuse a name a client cannot hold, and say which. `remove` takes
-one: a stored name a client cannot hold is inert on read, and removing it is how
-an operator clears one. An unrecognized name aborts the command before it writes
+Each permission applies to one principal kind. A client can hold
+`submit_results`, `perform_work`, and `host_sessions`. The `add`, `set`, and
+`clients approve --permission` commands reject user permissions. The error
+identifies the name as a user permission. Use `remove` to clear an inert user
+permission from a client's stored set. An unrecognized name aborts the command before it writes
 any client, so a typo never grants part of a fleet.
 
 `list` renders the stored set, inert names included, with nothing expanded:
@@ -617,7 +617,7 @@ groups**, one word for a set:
 |---|---|
 | `--org-member` | `submit_plans`, `read_plans`, `cancel_plans`, `read_clients`, `edit_catalog`; it files into and cancels in its organization's campaigns, `read_plans` reads them, `read_clients` reads the fleet, and `edit_catalog` changes the org entries of the descriptor catalog |
 | `--org-admin` | everything inside its **own** organization: the member's permission names, its devices (`manage_clients`) and its roster (`manage_orgs`: the organization, its people, and what they hold) |
-| `--server-admin` | the `_any_` verbs, including `edit_any_catalog`: every plan, device, roster, and org entry of the descriptor catalog on this server |
+| `--server-admin` | The `_any_` permissions, such as `edit_any_catalog` and `open_any_sessions`, cover these resources across the server:<br>Plans<br>Devices<br>Rosters<br>Organization entries of the descriptor catalog<br>Sessions |
 
 `--org-admin` carries only bare verbs, so the account's membership bounds it: it
 cannot reach another organization, create or delete one, or adopt an account
@@ -633,11 +633,20 @@ group: a revocation is stated by name. A group is a **spelling of a set, not a
 grant**: it expands where it is given and nothing records it, so widening a group
 in a later release never widens a set already written.
 
-So an account that got its group from an earlier release can lack a name that
-the group holds today, such as `edit_catalog` or `edit_any_catalog`. Give the
-name directly: `pipette-mgmt users permission add <user_id> edit_catalog` for a
-member or an org admin, and `pipette-mgmt users permission add <user_id>
-edit_any_catalog` for a server admin.
+An account can lack permissions that a later release adds to its group. Grant
+each missing permission individually.
+
+- For an organization member or administrator, run
+  `pipette-mgmt users permission add <user_id> edit_catalog`.
+- For server-wide catalog editing, run
+  `pipette-mgmt users permission add <user_id> edit_any_catalog`.
+- For server-wide sessions, run
+  `pipette-mgmt users permission add <user_id> open_any_sessions`.
+- To cancel every session, run
+  `pipette-mgmt users permission add <user_id> cancel_any_sessions`.
+
+Only the `--server-admin` group includes `open_sessions`. To grant it
+separately, specify `open_sessions` in the command.
 
 **Every assignment is normalized before it is stored.** A name another given
 name implies is dropped, and the command says which: `set <id> submit_plans
@@ -750,7 +759,7 @@ nobody approved.
 ### `pipette-mgmt clients owner show|set|clear`
 
 Which organization a device belongs to
-([storage.md §3.2.4](storage.md#324-ownership-client-ownersclient_idjson)).
+([storage.md §3.2.4](storage.md#324-ownership-client_owners)).
 `set` takes `--org`. `show` prints the owner. `clear` leaves the device
 unowned, which is also where a fresh self-registration starts: an operator
 vouches for a device, the device does not name itself. The organization is
@@ -836,7 +845,7 @@ succeeds, and its runtime output moves to the job's runtime-output object
 A held body whose day partition is past the warehouse lock window is archived
 unrecorded by the scorer too, so a client approved long after its submissions
 were held gets none of its failures into the warehouse
-([storage.md §5](storage.md#which-failures-reach-the-warehouse)).
+([warehouse.md](warehouse.md#which-failures-reach-the-warehouse)).
 
 #### `unverified delete --client-id <id>`
 
@@ -859,7 +868,7 @@ no output is an error, so a mistyped id does not read as a silent run.
 ### `pipette-mgmt dataset-cache probe|build|pins`
 
 Keeps upstream dataset corpora servable through `GET /datasets/{benchmark_id}`
-([design/vl-spec-decode-dataset-delivery.md](design/vl-spec-decode-dataset-delivery.md)).
+([dataset-delivery.md](dataset-delivery.md)).
 The upstream owns the data; mgmt serves its cached repack, or an eval corpus's
 package, only while the latest probe found the upstream publishing the pinned
 content. The pins are every catalog entry's, each organization's private
@@ -957,17 +966,15 @@ command holds it. With no lock held it exits 0.
 
 ### `pipette-mgmt reindex`
 
-Reconciles the reverse tag index (`tags-index/by-tag/`) against the forward tree
-(`tags-index/by-client/`): it creates missing reverse markers, drops orphan
-ones, and prunes the markers of deleted clients
-([authentication.md §7](authentication.md#7-client-tags)). Idempotent, and a
-no-op when the trees agree.
+Deletes the tags of clients whose record is gone
+([Device administration: Client tags](api/devices.md#client-tags)). A tag is one
+`client_tags` row, indexed both ways, so the two directions cannot drift.
+Idempotent, and a no-op when every tagged client exists.
 
-It refuses to run when no client record reads back but forward markers exist:
-with the records and the markers in separate sections, that is a misconfigured
-`[auth_storage]` more often than a fleet that is gone, and proceeding would drop
-every tag. Use [`flag-reindex`](#pipette-mgmt-flag-reindex) to request a rebuild
-of the eligible index.
+It refuses to run when no client record reads back but tags exist: that is a
+misconfigured deployment more often than a fleet that is gone, and proceeding
+would drop every tag. Use [`flag-reindex`](#pipette-mgmt-flag-reindex) to request
+a rebuild of the eligible index.
 
 ### `pipette-mgmt flag-reindex`
 
@@ -1004,8 +1011,9 @@ id. It writes only the job queue and takes no mutate lock.
 
 Read and cancel plans. Filing one is
 [`campaigns`](#pipette-mgmt-campaigns-createingestvariantsrevisererunrevertlistshowrenameownerdelete);
-[plan-ingestion.md](plan-ingestion.md) covers the ingestion flow (§8) and the
-plan lifecycle (§9). Only `results` leaves storage. The commands write only
+[plan-ingestion.md](plan-ingestion.md) covers the
+[ingestion flow](plan-ingestion.md#8-ingestion-flow-atomic-ish) and the
+[plan lifecycle](plan-ingestion.md#9-plan-lifecycle). Only `results` leaves storage. The commands write only
 `plans/` and the job queue, so they take no mutate lock.
 
 Identify a plan by its `plan_id`.
@@ -1140,10 +1148,10 @@ row's value names the pass that declared it when the warehouse records one, as
 jobs and settles the plan
 ([plan-ingestion.md §9](plan-ingestion.md#cancellation-and-teardown)). Until
 that run the jobs stay claimable, a held lease stays valid, and `status` reads
-as before with the pending cancel shown. A plan that stays `cancelling` across runs means teardown keeps
-failing, and each run exits non-zero. Cancelling is refused for a plan with no
-manifest and for a `complete` one; a plan already `cancelling` or `cancelled`
-reports a no-op.
+as before with the pending cancel shown. A plan that stays `cancelling` across
+runs means teardown keeps failing, and each run exits non-zero. Cancelling is
+refused for a plan with no manifest and for a `complete` one; a plan already
+`cancelling` or `cancelled` reports a no-op.
 
 ### `pipette-mgmt campaigns create|ingest|variants|revise|rerun|revert|list|show|rename|owner|delete`
 
@@ -1162,10 +1170,7 @@ filing command is a route's twin, with the route's rules:
 
 Filing a document, the refusals, the merge and the carry-over are
 [Campaigns: Filing a plan document](api/campaigns.md#filing-a-plan-document) and
-[plan-ingestion.md §6 to §9](plan-ingestion.md#62-ingestion-time). There is no
-`retarget`: only those commands move a campaign, onto a plan it just minted, so
-a plan never has two campaigns. A campaign holds no jobs: `delete` removes the
-pointer, and refuses while one of its plans runs with no cancel requested.
+[plan-ingestion.md](plan-ingestion.md#62-ingestion-time), sections 6 to 9.
 
 What differs from HTTP:
 
@@ -1236,12 +1241,7 @@ What differs from HTTP:
   nothing and says to run it again.
 
 `campaigns revert --to <PLAN_ID> --base <PLAN_ID>` files a new plan with a copy
-of the document of an earlier plan. It also cancels the plan that the campaign
-runs. The new plan always takes the finished runs of the campaign's earlier
-plans. The results of the copied plan then come back with no new runs. `--to`
-must name a plan of the campaign's history, at any depth. `--base` must name
-the plan that the campaign runs. The command imports nothing, because a stored document names
-each imported model by its vault arm.
+of the document of an earlier plan of the campaign.
 
 ```console
 $ pipette-mgmt --config config.toml campaigns revert campaign_01a0b60e-… --to plan-01a0b61c-… --base plan-01a0b7f2-…
@@ -1250,30 +1250,19 @@ It replaces plan-01a0b7f2-…: 3 job(s) carried over, 0 dropped.
 ```
 
 `campaigns variants --restore <PLAN_ID>:<INDEX>` appends one variant of an
-earlier plan to the plan that the campaign runs. The plan can be a plan of any
-campaign. The index counts the variants of that plan from 0, as
-[`GET /api/v1/plans/{plan_id}/variants`](api/plans/get_plan_variants.md) lists
-them. The finished runs of that plan answer the cells of the variant, so the
-restore does not run that work again. The revision records each restored
-variant. Repeat `--restore` for more variants. To replace a variant of the
-current plan, add `--remove` with its number:
+earlier plan to the plan that the campaign runs. Repeat `--restore` for more
+variants; to replace a variant of the current plan, add `--remove` with its
+number:
 
 ```console
 $ pipette-mgmt --config config.toml campaigns variants campaign_01a0b60e-… --restore plan-01a0b61c-…:1 --remove 0 --base plan-01a0b7f2-…
 ```
 
 `--carry-across-limit`, on `campaigns revise` and `campaigns variants`, keeps
-the finished runs of the replaced plan, and those the inherited plans offer,
-whatever `attempt_timeout_seconds` each run had, as `carry_across_limit` does on
-the two routes
+the finished runs whatever `attempt_timeout_seconds` each run had, as
+`carry_across_limit` does on the two routes
 ([carrying jobs into a revision](api/campaigns.md#carrying-jobs-into-a-revision)).
-Without the flag, a revision keeps such a run when the limit it was requested
-with, or the limit the replaced plan holds it under, is the new one (none on
-both sides included) or, both being set, is not above it, or when a plan on
-offer lists the run for the same body. The revision holds each kept run under
-the new limit, so a later revision needs the flag again only for a limit that
-neither of the two covers. Alone, the flag does not file the unchanged
-document. Run the command with `--dry-run` first:
+Run the command with `--dry-run` first:
 `requirements_rerun_job_count` counts the cells that would run again, failed
 ones included, and `dropped_job_ids` lists their jobs.
 
@@ -1295,12 +1284,9 @@ prints the state, the lock note, the labels and the current plan's tags.
 `campaigns labels <id> [KEY=VALUE…] [--clear]` and
 `campaigns tag <id> --plan <plan_id> --name <name> --message <why>` apply the
 rules of [`PATCH /api/v1/campaigns/{campaign_id}`](api/campaigns/update_campaign.md)
-and [`POST …/tags`](api/campaigns/create_plan_tag.md): a lock needs `--note`, a
-locked campaign is unlocked before it is archived, labels replace the whole
-set, and a tag name is taken once per campaign. A tag made here has no
+and [`POST …/tags`](api/campaigns/create_plan_tag.md). A tag made here has no
 `tagger`. `campaigns labels <id>` alone prints the labels, and
-`campaigns tags <id>` lists the tags. `plans cancel` refuses the plan a locked
-campaign runs, as the API does.
+`campaigns tags <id>` lists the tags.
 
 ### `pipette-mgmt catalog`
 
@@ -1319,8 +1305,9 @@ entry is always hand-made, and the CLI records its creator as `operator`.
 `catalog import [--since YYYY-MM-DD]` reads GitHub releases for
 `ggml-org/llama.cpp`. It creates one stable entry for each published `vX.Y.Z`
 release. It reads `nightly-tag.txt` to find the `b<N>` build. It also creates
-one daily entry for each finished UTC day with a complete build. A complete
-build has all known assets for its tag. The build must also be at least three
+one daily entry for each finished UTC day with a complete build, naming the
+newest complete build of that day. A complete build has all known assets for
+its tag. The build must also be at least three
 hours old by default.
 
 Set `GITHUB_TOKEN` in the command environment. The command needs `[database]`.
@@ -1487,42 +1474,18 @@ dry run. It accepts a member that another live entry also holds, and it prints
 the name of that entry. A dry run checks the input and prints the proposed
 entry. It writes nothing and makes no audit event.
 
-`catalog pin NAME` and `catalog hide NAME` require an active entry.
-`catalog unpin NAME` requires a pinned entry. `catalog unhide NAME` requires a
-hidden entry. A hidden entry still shows and resolves.
+These commands are the host twins of the org routes and apply the route's
+rules in both scopes. On the host they also act on global entries and check no
+permission. A stable or daily entry keeps its name, because the importer finds
+its entries by name.
 
-`catalog rename NAME NEW_NAME [--dry-run]` gives a hand-made entry a new name.
-The optional `--org <org>` selects an existing organization. The new name
-passes the same checks as a name in `create`. No tombstoned entry in the scope
-can hold it. A change of letter case only is also a rename, and the old
-spelling still finds the entry. A stable or daily entry keeps its name,
-because the importer finds its entries by name.
-
-If another live hand-made entry in the scope holds the new name, the command
-merges the entry into that entry. The members must pass the checks of
-`add-member`: one kind of descriptor, and for runtimes one runtime type and one
-build. If the target has a member with the same digest and key, the merge
-skips the source member and copies its download size if the target has no
-recorded size. The other members go to the end of the target entry in their
-original order. The command then deletes the source entry and prints the
-moved and skipped member keys. Nothing undoes a merge.
-
-The old name is free at once. In an organization, a bare old name then selects
-the global entry of that name, if one exists. A stored plan holds descriptors,
-so a rename does not change it. A plan file outside the server that gives the
-old name can fail or select a different entry.
-
-A successful rename adds a `catalog_rename` audit event with the stored old
-name and the new name, beside the command's audit event. A merge adds a
-`catalog_merge` audit event with the stored old name, the target name, and the
-moved and the skipped member keys. A dry run adds none.
-
-`catalog relabel NAME --format <format> --from <label> --to <label> [--dry-run]`
-changes the quantization label of one model member. The optional
-`--org <org>` selects an existing organization. No other member of the entry
-with the same format can hold the new label. The old label is free at once.
-The label is not part of the digest, so the member keeps its digest, its
-position and its descriptor.
+| Command | Route twin |
+|---|---|
+| `catalog pin\|unpin\|hide\|unhide NAME` | [`change_org_descriptor_entry_state`](api/descriptor-catalog/change_org_descriptor_entry_state.md) |
+| `catalog rename NAME NEW_NAME [--dry-run]` (renames, or merges into a live entry with that name) | [`rename_org_descriptor_entry`](api/descriptor-catalog/rename_org_descriptor_entry.md) |
+| `catalog relabel NAME --format <format> --from <label> --to <label> [--dry-run]` | [`relabel_org_descriptor_member`](api/descriptor-catalog/relabel_org_descriptor_member.md) |
+| `catalog remove-member NAME --member <key> [--dry-run]` | [`remove_org_descriptor_member`](api/descriptor-catalog/remove_org_descriptor_member.md) |
+| `catalog tombstone NAME` | [`change_org_descriptor_entry_state`](api/descriptor-catalog/change_org_descriptor_entry_state.md) with `tombstone` |
 
 `catalog set-family NAME FAMILY [--dry-run]` sets the family of a model
 entry. The model pickers of the clients group entries by family. Use
@@ -1578,26 +1541,6 @@ and records no such event. The command also records its usual command audit
 event. The `catalog family logo set` log event gives the digest of the logo in
 `logo_sha256`.
 
-`catalog remove-member NAME --member <key> [--dry-run]` removes one member
-from a hand-made entry. The optional `--org <org>` selects an organization
-that exists. The key has the form that `catalog list` prints:
-
-- `format::quantization` for a model member.
-- The flavor for a runtime member.
-- `-` for a runtime member without a flavor.
-
-The importer owns the members of a stable or daily entry, so the command
-refuses them. The command also refuses to remove the last member. To retire
-the whole entry, use `tombstone`.
-
-The other members keep their positions and their digests. A member that the
-entry gets later goes to the end. A stored plan holds descriptors, so a removal
-does not change it. After the removal, the selector for the member does not resolve. A
-result that only the removed member named loses that name.
-
-To put the member back, use `add-member`. The member then goes to the end
-with a new added time.
-
 `catalog move-to-global NAME --org <org> [--dry-run]` moves an org entry and
 its members to the global namespace in one step. The entry keeps its name,
 kind, state, release time and creation time. Each member keeps its position,
@@ -1645,11 +1588,7 @@ A dry run checks whether the change can succeed and prints the proposed change.
 It writes nothing and makes no audit event.
 
 `catalog tombstone NAME` permanently removes a name from reads and resolution.
-The name stays unavailable for reuse. A tombstone is for a wrong descriptor.
-For a typo in a name or in a quantization label, use `rename` or `relabel`.
-For a wrong member of an entry with other members, use `remove-member`.
-For an entry that holds another flavor or quantization of an entry, rename it
-to the name of that entry.
+The name stays unavailable for reuse.
 
 The command asks for the exact stored name, and the prompt needs a terminal.
 In a script, pass `--yes` to skip the prompt. A mismatched confirmation changes
@@ -1766,7 +1705,7 @@ command then exits nonzero after the summary.
 ### `pipette-mgmt vault list|show|delete|prune`
 
 Administer the **vault**, the private artifacts a plan can name
-([design/vault-resources.md](design/vault-resources.md),
+([vault.md](vault.md),
 [storage.md §3.4](storage.md#34-the-vault),
 [Vault](api/vault.md)). **Nothing here creates a resource**:
 files are uploaded and described over the API, from the machine that holds
@@ -1826,43 +1765,11 @@ moved the schema from migration 4 to 3: revert [4] (this binary's latest migrati
 
 `--to` moves the schema up or down, undoing each applied migration above the
 target newest first with its down script; without it the command only applies,
-so a stale binary never moves the schema down. To move down, roll the service
-back first (an older binary runs on a newer schema), then run the newer binary,
-which alone carries the down scripts. Undoing `0003` drops the account type, so
-every account reads `human`. Undoing `0004` drops the outcome index; the older
-binary writes records but no rows, so a row that stays can hold an old outcome
-([storage.md §4.3](storage.md#43-the-outcome-index)). The command undoes nothing,
-and exits non-zero, while a migration above the target is missing from this
-binary, has no down script (`0001`, `0002`), or changed after it was applied.
-
-Undoing `0007` drops the job-cell index and the run flags of the outcome index.
-Undoing `0008` drops the note and the revision change of each plan.
-Undoing `0011` drops the campaign readers' scopes, and is refused while any
-account has one: disable the readers before the rollback, and retire them.
-
-`0039` moves each stored failed policy of a campaign group, and each copy in
-the members' policy states, to `codes`, a key an older binary refuses: every
-code it lists, else `runtime_error`, `device_error` and `unspecified`, at its
-`max_reruns`, which becomes 0. Until the newer binary runs, the older one
-answers 500 on the policy routes and member adds of such a group, and its
-queue-maintenance skips the group and fails. Deploy right after `db migrate`. A
-failed policy the older binary turns on in between is stored without codes,
-and the newer binary reports it unreadable and skips its group until someone
-sets its codes or turns it off. On a rollback, undo `0039` right after the
-older binary is back; the undo gives each failed policy, and each copy in the
-members' policy states, its largest code's re-runs as `max_reruns` and takes
-the codes out.
-
-An older binary also refuses the failure code `device_not_ready`, so deploy
-before any client sends it. Until then the server answers `400` to such a
-failure and records nothing: the job waits out its lease, and the pipette
-worker stops rather than claim the job again. Once one is stored, do not roll
-back below the release that added it; roll forward instead. The older binary
-answers `500` on `GET /jobs/{id}` wherever it reads one, and logs a scoring
-error on every run for one still in `submissions/incoming/`. Once its row is in
-the warehouse, it cannot write a later result of the same benchmark, client
-and day: each scoring run stops at that result, and the next run writes again
-the rows the stopped one wrote just before it, duplicating them.
+so a stale binary never moves the schema down. The command undoes nothing, and
+exits non-zero, while a migration above the target is missing from this binary,
+has no down script (`0001`, `0002`), or changed after it was applied. When to
+move down, and which targets are allowed, is the rollback runbook
+([operations.md §2.3](operations.md#23-deploying-and-rolling-back-a-release)).
 
 `db check` exits non-zero unless the database answers, sorts in byte order, and
 holds every migration this binary has, unchanged. `serve` runs it before it
@@ -1955,9 +1862,8 @@ and the campaign's current plan no longer holds it. Per member it reads the
 rows of those jobs from pipette-duckdb at once, and the record of each such job
 with no rows yet.
 
-Run the command once after the deploy that adds migration `0037`
-([operations.md §3.6](operations.md#36-record-the-re-runs-filed-before-migration-0037)),
-and again after the pass fails to record a filing's re-runs. A second run
+Run the command after the pass fails to record a filing's re-runs
+([operations.md §3.1](operations.md#31-job-queue-maintenance)). A second run
 records nothing: a row recorded already is kept as it is.
 
 ```
@@ -1995,9 +1901,8 @@ holder, rather than corrupting data. The mutate lock covers
 `fix-vault-labels`, and `requeue-eval`. `--dry-run` invocations are read-only
 and skip the lock.
 `serve` is **not** covered, and neither are the auth-store commands
-(`clients …`, `users …`, `reindex`, `flag-reindex`), which write
-`[auth_storage]`, the two relation keyspaces `user-orgs/` and `client-owners/`,
-and `tags-index/`. The `models` commands are not covered either: the audits are
+(`clients …`, `users …`, `reindex`, `flag-reindex`), which write records in
+`[database]`. The `models` commands are not covered either: the audits are
 read-only, so a scoring pass can run alongside them.
 
 `score-eval` uses a separate `locks/score-eval.lock`: it prevents overlapping

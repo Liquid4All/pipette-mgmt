@@ -37,5 +37,4 @@ server log.
 |--------|------|
 | 200 | A page of the plans in the caller's scope |
 | 400 | `status`, `scope`, `order` or `names` is invalid; `submitted_by` is not a user id, or the query carries a parameter this route does not list; `campaign_id` is not a campaign id; `limit` is zero or above the configured maximum; or `cursor` is malformed |
-| 401 | Missing or invalid auth headers, or an `X-Client-Id` that is not a `user_…` |
 | 403 | Caller holds neither `read_plans` nor `read_any_plans`, or asked for `scope=all` without `read_any_plans` |

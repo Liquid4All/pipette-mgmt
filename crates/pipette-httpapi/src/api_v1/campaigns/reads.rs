@@ -65,7 +65,9 @@ pub async fn list_campaigns(
             page_within_reach(
                 &state.config,
                 query,
-                |campaign: &Campaign| reach.admits(campaign) && in_state(&filter, campaign),
+                |campaign: &Campaign| {
+                    listed(campaign) && reach.admits(campaign) && in_state(&filter, campaign)
+                },
                 "campaigns",
                 |after, limit| {
                     let store = state.campaign_store.clone();
@@ -244,6 +246,12 @@ fn in_state(filter: &CampaignListQuery, campaign: &Campaign) -> bool {
         .is_none_or(|states| states.is_empty() || states.contains(&campaign.state))
 }
 
+/// Whether a campaign listing shows `campaign`: every campaign but a session
+/// campaign, whose sessions the session routes show.
+fn listed(campaign: &Campaign) -> bool {
+    !campaign.is_session()
+}
+
 /// The campaign `plan_id`'s manifest names, so a superseded plan finds it
 /// without a walk; empty, not refused, for no such plan or one outside the filters.
 async fn filed_into(
@@ -270,7 +278,8 @@ async fn filed_into(
         campaign
             .into_iter()
             .filter(|campaign| {
-                reach.admits(campaign)
+                listed(campaign)
+                    && reach.admits(campaign)
                     && admits_filter(query.org_id.as_ref(), &campaign.owner)
                     && in_state(filter, campaign)
             })
@@ -418,7 +427,9 @@ pub async fn org_campaigns(
     // Newest first; the store returns creation order, so a reversal suffices.
     let campaigns = Highlights::of(
         listing.items.iter().rev().filter(|campaign| {
-            reach.admits(campaign) && admits_filter(Some(org_id), &campaign.owner)
+            listed(campaign)
+                && reach.admits(campaign)
+                && admits_filter(Some(org_id), &campaign.owner)
         }),
         shown,
     );
@@ -444,12 +455,16 @@ pub async fn org_campaigns(
 
 /// Whether `user` may administer `campaign`'s record; advisory, the write routes
 /// still decide. Only a `403` reads as `false`: swallowing a store failure would
-/// tell an administrator the campaign is not theirs.
+/// tell an administrator the campaign is not theirs. The API refuses record
+/// writes to session campaigns.
 async fn may_administer(
     state: &AppState,
     caller: Caller<'_>,
     campaign: &Campaign,
 ) -> Result<bool, AppError> {
+    if campaign.is_session() {
+        return Ok(false);
+    }
     match CampaignAuthority::resolve(state, caller).await {
         Ok(authority) => Ok(authority.may_administer(&campaign.owner)),
         Err(AppError::Forbidden(_)) => Ok(false),

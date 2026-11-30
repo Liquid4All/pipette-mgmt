@@ -265,26 +265,21 @@ async fn test_a_pending_client_hears_about_its_status_not_its_permissions() -> a
 
 /// No `job_id` is an ad-hoc result needing `submit_results`; an echoed claim
 /// needs `perform_work`. An approved client is refused, not held, with the
-/// unverified archive on too.
+/// unverified archive on too. The approved client holds `other`. The server
+/// rejects the request when the client lacks the permission the body requires.
 #[rstest]
-#[case::ad_hoc(false, ClientPermission::SubmitResults)]
-#[case::claimed_job(true, ClientPermission::PerformWork)]
+#[case::ad_hoc(false, ClientPermission::SubmitResults, ClientPermission::PerformWork)]
+#[case::claimed_job(true, ClientPermission::PerformWork, ClientPermission::SubmitResults)]
 #[tokio::test]
 async fn test_a_submission_requires_the_permission_its_body_names(
     #[case] echoes_a_claim: bool,
     #[case] required: ClientPermission,
+    #[case] other: ClientPermission,
     #[values(false, true)] archive: bool,
 ) -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     setup_benchmarks(dir.path())?;
     let state = pipette_web_testkit::make_state_with_unverified(dir.path(), archive).await?;
-
-    // The other name of the vocabulary, so the refusal is about *which*
-    // permission the body needs rather than about holding none at all.
-    let other = match required {
-        ClientPermission::PerformWork => ClientPermission::SubmitResults,
-        ClientPermission::SubmitResults => ClientPermission::PerformWork,
-    };
 
     let body = async |state: &AppState, client_id: &ClientId, job: &str| -> anyhow::Result<Value> {
         let mut body = pipette_web_testkit::valid_submission("prefill_throughput_256");

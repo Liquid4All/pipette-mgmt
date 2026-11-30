@@ -857,7 +857,10 @@ async fn test_the_first_sign_in_surfaces_the_keys_held_before_it(
                 | AuditAction::CatalogSetFamily { .. }
                 | AuditAction::CatalogSetFamilyLogo { .. }
                 | AuditAction::CatalogMoveToGlobal { .. }
-                | AuditAction::GroupPolicy { .. } => None,
+                | AuditAction::GroupPolicy { .. }
+                | AuditAction::SessionRequested { .. }
+                | AuditAction::SessionStarted { .. }
+                | AuditAction::SessionEnded { .. } => None,
             })
             .collect()
     };

@@ -12,17 +12,20 @@ use httpmock::MockServer;
 use rstest::rstest;
 use serde_json::json;
 
+use pipette_core::benchmark::SESSION_BENCHMARK_ID;
 use pipette_core::client::ClientStatus;
 use pipette_core::organization::Organization;
 use pipette_httpapi::state::AppState;
-use pipette_plan_types::{BenchmarkType, ClientId, ClientOwner, UserId, UserKeyId, UserStatus};
+use pipette_plan_types::{
+    BenchmarkType, ClientId, ClientOwner, ClientPermission, UserId, UserKeyId, UserStatus,
+};
 use pipette_web_testkit::{
     auth_headers, authed_get, authed_get_with_headers, authed_post, authed_user_get, benchmark_ids,
-    body_json, make_object_state, make_object_state_from_config, own_client, own_client_by_org,
-    register_and_approve, register_pending, registered_user, seed_org, set_user_org,
-    set_user_status, setup_benchmarks, setup_private_benchmark, setup_scheduler_benchmarks,
-    test_config_with_evals_url, unauthed_get, unauthed_get_with_headers, user_auth_headers,
-    valid_submission,
+    body_json, grant, make_object_state, make_object_state_from_config, own_client,
+    own_client_by_org, register_and_approve, register_approve_and_grant, register_pending,
+    registered_user, seed_org, set_user_org, set_user_status, setup_benchmarks,
+    setup_private_benchmark, setup_scheduler_benchmarks, test_config_with_evals_url, unauthed_get,
+    unauthed_get_with_headers, user_auth_headers, valid_submission, write_private_entry,
 };
 
 /// The private entry every visibility test seeds, beside the four public ones.
@@ -405,6 +408,143 @@ async fn a_catalog_read_whose_claimed_identity_does_not_hold_is_refused(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug)]
+enum SessionReader {
+    Anonymous,
+    Account,
+    /// An approved device without `host_sessions`.
+    Device,
+    /// A pending device that holds `host_sessions`.
+    PendingHostDevice,
+    /// An approved device that holds `host_sessions`.
+    HostDevice,
+}
+
+async fn session_reader(
+    state: &AppState,
+    reader: SessionReader,
+) -> anyhow::Result<Option<Claimant>> {
+    let host = [ClientPermission::HostSessions];
+    Ok(match reader {
+        SessionReader::Anonymous => None,
+        SessionReader::Account => {
+            let (key, user_id, key_id) = registered_user(state, &[]).await?;
+            Some(Claimant::Account(key, user_id, key_id))
+        }
+        SessionReader::Device => {
+            let (key, client_id) = register_and_approve(state).await?;
+            Some(Claimant::Device(key, client_id))
+        }
+        SessionReader::PendingHostDevice => {
+            let (key, client_id) = register_pending(state).await?;
+            grant(state, &client_id, &host).await?;
+            Some(Claimant::Device(key, client_id))
+        }
+        SessionReader::HostDevice => {
+            let (key, client_id) = register_approve_and_grant(state, &host).await?;
+            Some(Claimant::Device(key, client_id))
+        }
+    })
+}
+
+async fn get_as(
+    state: &AppState,
+    claimant: Option<&Claimant>,
+    uri: &str,
+) -> anyhow::Result<axum::http::Response<axum::body::Body>> {
+    match claimant {
+        Some(claimant) => authed_get_with_headers(state, uri, &claimant.headers(uri)?).await,
+        None => unauthed_get(state, uri).await,
+    }
+}
+
+/// The session entry is in the listing, in a `type=session` listing and at its
+/// id for an approved device with `host_sessions`. Every other reader gets the
+/// catalog without it and `404` for its id.
+#[rstest]
+#[case::anonymous(SessionReader::Anonymous, false)]
+#[case::account(SessionReader::Account, false)]
+#[case::device(SessionReader::Device, false)]
+#[case::pending_host_device(SessionReader::PendingHostDevice, false)]
+#[case::host_device(SessionReader::HostDevice, true)]
+#[tokio::test]
+async fn only_an_approved_device_with_host_sessions_sees_the_session_entry(
+    #[case] reader: SessionReader,
+    #[case] sees: bool,
+    #[values("/benchmarks", "/api/v2/benchmarks")] route: &str,
+) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    setup_benchmarks(dir.path())?;
+    let state = make_object_state(dir.path()).await?;
+    let claimant = session_reader(&state, reader).await?;
+
+    let ids = listed(get_as(&state, claimant.as_ref(), route).await?).await?;
+    assert_eq!(ids.iter().any(|id| id == SESSION_BENCHMARK_ID), sees);
+    assert_eq!(ids.len(), if sees { 5 } else { 4 });
+
+    let filtered = format!("{route}?type=session");
+    let ids = listed(get_as(&state, claimant.as_ref(), &filtered).await?).await?;
+    let expected: Vec<String> = if sees {
+        vec![SESSION_BENCHMARK_ID.to_string()]
+    } else {
+        Vec::new()
+    };
+    assert_eq!(ids, expected);
+
+    let by_id = format!("{route}/{SESSION_BENCHMARK_ID}");
+    let resp = get_as(&state, claimant.as_ref(), &by_id).await?;
+    assert_eq!(resp.headers()[header::CACHE_CONTROL], "private, no-cache");
+    if sees {
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await?;
+        assert_eq!(body["benchmark_type"], "session");
+        assert!(body.get("org_id").is_none());
+    } else {
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_json(resp).await?["error"], "benchmark not found");
+    }
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_account_cannot_read_a_stored_private_session(
+    #[values("/benchmarks", "/api/v2/benchmarks")] route: &str,
+) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (state, acme) = state_with_a_private_entry(dir.path()).await?;
+    let id = "private_session";
+    write_private_entry(
+        dir.path(),
+        &acme.org_id,
+        id,
+        r#"benchmark_type = "session""#,
+    )?;
+    let (key, user_id, key_id) = registered_user(&state, &[]).await?;
+    set_user_org(&state, &user_id, Some(acme.org_id)).await?;
+    let resp = authed_user_get(&state, &key, &user_id, &key_id, &format!("{route}/{id}")).await?;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(resp).await?["error"], "benchmark not found");
+    Ok(())
+}
+
+/// The grant changes the catalog's `ETag`. A request with the old tag gets
+/// `200` and the updated catalog.
+#[rstest]
+#[tokio::test]
+async fn the_etag_tells_the_session_views_apart(
+    #[values("/benchmarks", "/api/v2/benchmarks")] route: &str,
+) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    setup_benchmarks(dir.path())?;
+    let state = make_object_state(dir.path()).await?;
+    let (key, client_id) = register_and_approve(&state).await?;
+
+    let without = etag(&authed_get(&state, &key, &client_id, route).await?)?;
+    grant(&state, &client_id, &[ClientPermission::HostSessions]).await?;
+    assert_updated_catalog(&state, &key, &client_id, route, &without).await
+}
+
 /// The `ETag` is over what the reader is served, so an anonymous listing's
 /// tag does not `304` a member's request: a cache that revalidates on behalf
 /// of a different principal gets the right body, not a stale one.
@@ -419,29 +559,21 @@ async fn the_etag_tells_the_two_views_apart(
     own_client_by_org(&state, &client_id, &acme.org_id).await?;
 
     let public = unauthed_get(&state, route).await?;
-    let public_etag = public
-        .headers()
-        .get(header::ETAG)
-        .ok_or_else(|| anyhow::anyhow!("missing etag"))?
-        .to_str()?
-        .to_string();
-    let member = authed_get(&state, &key, &client_id, route).await?;
-    let member_etag = member
-        .headers()
-        .get(header::ETAG)
-        .ok_or_else(|| anyhow::anyhow!("missing etag"))?
-        .to_str()?
-        .to_string();
-    assert_ne!(public_etag, member_etag);
+    assert_updated_catalog(&state, &key, &client_id, route, &etag(&public)?).await
+}
 
-    let mut headers = auth_headers(&key, &client_id, "GET", route)?;
-    headers.push((header::IF_NONE_MATCH.as_str(), public_etag));
-    let resp = authed_get_with_headers(&state, route, &headers).await?;
-    assert_eq!(
-        resp.status(),
-        StatusCode::OK,
-        "the public tag does not match the member's view"
-    );
+async fn assert_updated_catalog(
+    state: &AppState,
+    key: &SigningKey,
+    client_id: &ClientId,
+    route: &str,
+    previous_etag: &str,
+) -> anyhow::Result<()> {
+    let mut headers = auth_headers(key, client_id, "GET", route)?;
+    headers.push((header::IF_NONE_MATCH.as_str(), previous_etag.to_owned()));
+    let resp = authed_get_with_headers(state, route, &headers).await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_ne!(etag(&resp)?, previous_etag);
     Ok(())
 }
 
@@ -841,8 +973,14 @@ async fn test_unauthed_client_can_list_benchmarks() -> anyhow::Result<()> {
 
 #[rstest]
 #[tokio::test]
-async fn test_benchmark_list_honors_if_none_match(
-    #[values("/benchmarks", "/api/v2/benchmarks")] route: &str,
+async fn catalog_revalidates_with_private_cache_control(
+    #[values(
+        "/benchmarks",
+        "/api/v2/benchmarks",
+        "/benchmarks/prefill_throughput_256",
+        "/api/v2/benchmarks/prefill_throughput_256"
+    )]
+    route: &str,
 ) -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     setup_benchmarks(dir.path())?;
@@ -850,17 +988,18 @@ async fn test_benchmark_list_honors_if_none_match(
 
     let resp = unauthed_get(&state, route).await?;
     assert_eq!(resp.status(), StatusCode::OK);
-    let etag = resp
-        .headers()
-        .get(header::ETAG)
-        .ok_or_else(|| anyhow::anyhow!("missing etag header"))?
-        .to_str()?
-        .to_string();
+    assert_eq!(resp.headers()[header::CACHE_CONTROL], "private, no-cache");
+    let tag = etag(&resp)?;
 
-    let resp =
-        unauthed_get_with_headers(&state, route, &[(header::IF_NONE_MATCH.as_str(), etag)]).await?;
+    let resp = unauthed_get_with_headers(
+        &state,
+        route,
+        &[(header::IF_NONE_MATCH.as_str(), tag.clone())],
+    )
+    .await?;
     assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
-    assert!(resp.headers().get(header::ETAG).is_some());
+    assert_eq!(resp.headers()[header::CACHE_CONTROL], "private, no-cache");
+    assert_eq!(etag(&resp)?, tag);
     Ok(())
 }
 
@@ -879,35 +1018,6 @@ async fn test_unauthed_client_can_get_benchmark() -> anyhow::Result<()> {
     );
     assert_eq!(body["benchmark_type"].as_str(), Some("prefill_throughput"));
     assert!(body.get("visibility").is_none());
-    Ok(())
-}
-
-#[rstest]
-#[tokio::test]
-async fn test_get_benchmark_honors_if_none_match(
-    #[values(
-        "/benchmarks/prefill_throughput_256",
-        "/api/v2/benchmarks/prefill_throughput_256"
-    )]
-    route: &str,
-) -> anyhow::Result<()> {
-    let dir = tempfile::tempdir()?;
-    setup_benchmarks(dir.path())?;
-    let state = make_object_state(dir.path()).await?;
-
-    let resp = unauthed_get(&state, route).await?;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let etag = resp
-        .headers()
-        .get(header::ETAG)
-        .ok_or_else(|| anyhow::anyhow!("missing etag header"))?
-        .to_str()?
-        .to_string();
-
-    let resp =
-        unauthed_get_with_headers(&state, route, &[(header::IF_NONE_MATCH.as_str(), etag)]).await?;
-    assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
-    assert!(resp.headers().get(header::ETAG).is_some());
     Ok(())
 }
 

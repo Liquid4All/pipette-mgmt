@@ -12,8 +12,8 @@ use serde::Serialize;
 
 use pipette_core::benchmark::Benchmark;
 use pipette_plan_types::{
-    BenchmarkDefinition, BenchmarkId, CatalogEntry, CatalogQuery, EvalBenchmark, EvalSample,
-    NonEmptyString, OrgId,
+    BenchmarkDefinition, BenchmarkId, BenchmarkType, CatalogEntry, CatalogQuery, EvalBenchmark,
+    EvalSample, NonEmptyString, OrgId,
 };
 
 use crate::auth::CatalogReader;
@@ -91,7 +91,8 @@ pub(crate) async fn org_benchmark(
 }
 
 /// The public entry, else the reader's organization's. An outsider gets the
-/// same `404` as an unknown id, so a private id discloses nothing.
+/// same `404` as an unknown id, so a private id discloses nothing. A reader
+/// that does not see sessions gets that `404` for a session entry too.
 async fn lookup_benchmark(
     state: &AppState,
     reader: &CatalogReader,
@@ -102,16 +103,20 @@ async fn lookup_benchmark(
             "failed to load the benchmark catalog to look up one benchmark: {e:#}"
         ))
     })?;
-    if let Some(benchmark) = public.get(benchmark_id) {
-        return Ok(benchmark.clone());
+    let benchmark = match public.get(benchmark_id) {
+        Some(benchmark) => benchmark.clone(),
+        None => org_benchmark(state, reader.org_id(state).await?, benchmark_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("benchmark not found".into()))?,
+    };
+    if benchmark.benchmark_type() == BenchmarkType::Session && !reader.sees_sessions(state).await? {
+        tracing::debug!(%benchmark_id, "session benchmark lookup refused: the reader does not see sessions");
+        return Err(AppError::NotFound("benchmark not found".into()));
     }
-    org_benchmark(state, reader.org_id(state).await?, benchmark_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound("benchmark not found".into()))
+    Ok(benchmark)
 }
 
-/// The entries `reader` is served, of the `type` the query names if any,
-/// sorted by id: what both catalog listings serve.
+/// Return visible entries that match the optional type filter, sorted by ID.
 async fn list_catalog(
     state: &AppState,
     reader: &CatalogReader,
@@ -123,10 +128,15 @@ async fn list_catalog(
         ))
     })?;
     let private = private_catalog(state, reader, &catalog).await?;
+    let sees_sessions = query
+        .type_filter
+        .is_none_or(|wanted| wanted == BenchmarkType::Session)
+        && reader.sees_sessions(state).await?;
     let mut benchmarks: Vec<Benchmark> = catalog
         .values()
         .cloned()
         .chain(private.into_values())
+        .filter(|b| sees_sessions || b.benchmark_type() != BenchmarkType::Session)
         .filter(|b| {
             query
                 .type_filter

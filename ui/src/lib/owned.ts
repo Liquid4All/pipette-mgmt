@@ -49,9 +49,9 @@ export const underTrail = (under: Under, label: string): readonly Crumb[] => [..
  * The listing a record `owner` owns sits under (the classic `owner_branch`): its
  * organization's where the tree draws it (`known`), else everything's.
  */
-export function ownerBranch(owner: PrincipalOwner, known: (OrgRef | null)[], pages: OwnedPages): Under {
+export function ownerBranch(owner: PrincipalOwner, known: (OrgRef | null)[], pages: OwnedPages, linked: boolean): Under {
   const org = known.find((each) => each?.org_id === principalOf(owner));
-  if (org) return { href: pathOf({ page: pages.org, org: handle(org) } as Route), section: orgTrail(org) };
+  if (org) return { href: pathOf({ page: pages.org, org: handle(org) } as Route), section: orgTrail(org, linked) };
   return { href: pathOf({ page: pages.all } as Route), section: [] };
 }
 

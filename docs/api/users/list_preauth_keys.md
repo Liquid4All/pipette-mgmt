@@ -19,4 +19,3 @@ than the caller.
 | Status | When |
 |--------|------|
 | 200 | The keys, newest first |
-| 403 | The caller does not hold `manage_orgs` |

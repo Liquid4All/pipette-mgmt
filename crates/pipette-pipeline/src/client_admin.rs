@@ -295,6 +295,11 @@ async fn settle_leases(
                     job_id = %lease.job_id,
                     "deleted the lease of a deleted client: its job already has a result"
                 ),
+                Ok(LeaseResolution::RetiringSession) => tracing::info!(
+                    client_id = %client_id,
+                    job_id = %lease.job_id,
+                    "ended the session lease of a deleted client"
+                ),
                 Ok(LeaseResolution::Gone) => {}
                 Err(e) => tracing::warn!(
                     client_id = %client_id,

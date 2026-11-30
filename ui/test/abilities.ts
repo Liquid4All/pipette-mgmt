@@ -16,13 +16,14 @@ const IMPLIED: Partial<Record<UserPermission, UserPermission[]>> = {
   read_any_orgs: ["read_orgs"],
   manage_any_orgs: ["manage_orgs", "read_any_orgs"],
   edit_any_catalog: ["edit_catalog"],
+  open_any_sessions: ["open_sessions"],
 };
 
 // `UserPermission::is_admin`: what a service account never holds.
 const ADMIN: UserPermission[] = [
   "manage_orgs", "manage_clients", "submit_any_plans", "read_any_plans", "cancel_any_plans",
   "read_any_clients", "read_any_orgs", "manage_any_orgs", "manage_any_clients",
-  "edit_any_catalog",
+  "edit_any_catalog", "open_sessions", "open_any_sessions", "cancel_any_sessions",
 ];
 
 const resolved = (names: UserPermission[]): Set<UserPermission> => {

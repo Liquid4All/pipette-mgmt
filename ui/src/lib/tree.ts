@@ -46,7 +46,7 @@ export function orgLeaves(org: { slug: string; org_id: string }, reads: Reads): 
     { label: "Vault", href: orgLink(org, "/vault") },
     { label: "Benchmarks", href: orgLink(org, "/benchmarks") },
     ...(reads.roster ? [{ label: "Members", href: orgLink(org, "/members") }] : []),
-    ...(reads.roster && reads.fleet ? [{ label: "Devices", href: orgLink(org, "/devices") }] : []),
+    ...(reads.fleet ? [{ label: "Devices", href: orgLink(org, "/devices") }] : []),
     ...(reads.audit ? [{ label: "Audit", href: orgLink(org, "/audit") }] : []),
     ...(reads.roster ? [{ label: "Settings", href: orgLink(org) }] : []),
   ];
@@ -56,7 +56,8 @@ export function orgLeaves(org: { slug: string; org_id: string }, reads: Reads): 
 export const serverLeaves = (everyOrg: boolean, fleet: boolean, everyPlan: boolean, everyAudit: boolean): Leaf[] => [
   ...(everyOrg ? [{ label: "Organizations", href: "/app/orgs" },
                   { label: "Unaffiliated users", href: "/app/server/users" }] : []),
-  ...(fleet ? [{ label: "Unclaimed devices", href: "/app/server/devices" }] : []),
+  ...(fleet ? [{ label: "Unclaimed devices", href: "/app/server/devices" },
+               { label: "Session history", href: "/app/sessions" }] : []),
   { label: "Catalog", href: "/app/server/catalog" },
   ...(everyPlan ? [{ label: "Model params", href: "/app/server/model-params" }] : []),
   ...(everyAudit ? [{ label: "Audit log", href: "/app/server/audit" }] : []),

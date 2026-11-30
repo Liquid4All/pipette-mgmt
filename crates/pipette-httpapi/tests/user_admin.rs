@@ -369,6 +369,53 @@ async fn a_grant_cannot_exceed_what_the_caller_holds() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The organization administrator group grants no session permissions.
+/// A caller who holds only this group cannot grant either session permission.
+#[rstest::rstest]
+#[case::open_sessions(UserPermissionGroup::ServerAdmin, "open_sessions", StatusCode::OK)]
+#[case::open_any_sessions(UserPermissionGroup::ServerAdmin, "open_any_sessions", StatusCode::OK)]
+#[case::cancel_any_sessions(
+    UserPermissionGroup::ServerAdmin,
+    "cancel_any_sessions",
+    StatusCode::OK
+)]
+#[case::org_admin_cannot_cancel(
+    UserPermissionGroup::OrgAdmin,
+    "cancel_any_sessions",
+    StatusCode::FORBIDDEN
+)]
+#[case::org_admin_holds_none(UserPermissionGroup::OrgAdmin, "open_sessions", StatusCode::FORBIDDEN)]
+#[tokio::test]
+async fn a_session_name_is_granted_and_revoked_by_name(
+    #[case] granter: UserPermissionGroup,
+    #[case] name: &str,
+    #[case] status: StatusCode,
+) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    setup_benchmarks(dir.path())?;
+    let state = make_state(dir.path()).await?;
+    let root = server_admin(&state).await?;
+    let acme = create_org(&state, &root, "acme").await?;
+    let caller = registered_user(&state, &[]).await?;
+    place(&state, &root, &caller.1, &acme, granter.permissions()).await?;
+    let member = registered_user(&state, &[]).await?;
+    place(&state, &root, &member.1, &acme, &[]).await?;
+    let uri = format!("/api/v1/users/{}/permissions", member.1);
+
+    let resp = signed_json(&state, &caller, "PATCH", &uri, &json!({ "add": [name] })).await?;
+    assert_eq!(resp.status(), status);
+    if status != StatusCode::OK {
+        assert!(stored_names(&state, &member.1).await?.is_empty());
+        return Ok(());
+    }
+    assert_eq!(stored_names(&state, &member.1).await?, [name]);
+
+    let resp = signed_json(&state, &caller, "PATCH", &uri, &json!({ "remove": [name] })).await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(stored_names(&state, &member.1).await?.is_empty());
+    Ok(())
+}
+
 /// Each account write and pre-auth key route is refused, granting itself
 /// `manage_orgs` included.
 #[tokio::test]

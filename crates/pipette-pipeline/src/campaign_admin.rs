@@ -17,8 +17,8 @@ use pipette_core::vault::VaultOwner;
 use pipette_plan_types::{
     Answered, BenchmarkId, BenchmarkType, CampaignGroupId, CampaignId, CampaignState,
     ClientRunSpec, CreatePlanTagRequest, FailureSource, JobId, ModelReplacement,
-    NonEmptyTrimmedString, PlanId, PlanStatus, PlanTag, PolicyKind, ReplacedModel, RestoredVariant,
-    RevisionChange, UserId,
+    NonEmptyTrimmedString, OrgId, PlanId, PlanStatus, PlanTag, PolicyKind, ReplacedModel,
+    RestoredVariant, RevisionChange, UserId,
 };
 use pipette_store::{
     CampaignGroupStore, CampaignStore, Listing, PLAN_JOB_CONCURRENCY, PlanFilter, PlanStore,
@@ -117,6 +117,10 @@ pub enum CampaignAdminError {
     /// A record written before a campaign had to have a first plan.
     #[error("campaign {0} runs no plan to revise")]
     NoPlan(CampaignId),
+    #[error(
+        "campaign {0} is a session campaign: it holds the sessions of one account, and takes no other write"
+    )]
+    SessionCampaign(CampaignId),
     #[error("campaign {0} is archived: unarchive it to file a plan into it")]
     Archived(CampaignId),
     #[error("campaign {campaign_id} is locked ({note}): unlock it to change its plans")]
@@ -434,6 +438,48 @@ pub async fn advance(
     before: &Campaign,
     plan_id: PlanId,
 ) -> Result<Advanced, CampaignAdminError> {
+    advance_plan(campaigns, plans, before, plan_id, None).await
+}
+
+/// Commit a session's campaign advance and make its staged job eligible for
+/// publication in the same store transaction.
+pub async fn advance_session(
+    campaigns: &dyn CampaignStore,
+    plans: &dyn PlanStore,
+    before: &Campaign,
+    manifest: &PlanManifest,
+    required_org: Option<&OrgId>,
+    requested: &pipette_plan_types::AuditEvent,
+) -> Result<Advanced, CampaignAdminError> {
+    let session = SessionAdvance {
+        manifest,
+        required_org,
+        requested,
+    };
+    advance_plan(
+        campaigns,
+        plans,
+        before,
+        manifest.plan_id.clone(),
+        Some(session),
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+struct SessionAdvance<'a> {
+    manifest: &'a PlanManifest,
+    required_org: Option<&'a OrgId>,
+    requested: &'a pipette_plan_types::AuditEvent,
+}
+
+async fn advance_plan(
+    campaigns: &dyn CampaignStore,
+    plans: &dyn PlanStore,
+    before: &Campaign,
+    plan_id: PlanId,
+    session: Option<SessionAdvance<'_>>,
+) -> Result<Advanced, CampaignAdminError> {
     let campaign_id = &before.campaign_id;
     let mut tries = 0;
     loop {
@@ -452,6 +498,17 @@ pub async fn advance(
                 cancelled,
             });
         }
+        if session.is_some() && !campaign.state.is_active() {
+            cancel_unadvanced(
+                plans,
+                campaign_id,
+                &plan_id,
+                "its campaign is locked or archived",
+            )
+            .await;
+            require_unlocked(&campaign)?;
+            return Err(CampaignAdminError::Archived(campaign_id.clone()));
+        }
         if tries == REPLACE_ATTEMPTS {
             let cancelled = cancel_unadvanced(
                 plans,
@@ -467,7 +524,9 @@ pub async fn advance(
             });
         }
         tries += 1;
-        if let Some(advanced) = write_head(campaigns, plans, campaign, plan_id.clone()).await? {
+        if let Some(advanced) =
+            write_head(campaigns, plans, campaign, plan_id.clone(), session).await?
+        {
             return Ok(advanced);
         }
     }
@@ -531,16 +590,27 @@ async fn write_head(
     plans: &dyn PlanStore,
     read: Campaign,
     plan_id: PlanId,
+    session: Option<SessionAdvance<'_>>,
 ) -> Result<Option<Advanced>, CampaignAdminError> {
     let campaign_id = read.campaign_id.clone();
     let superseded = read.current_plan_id.clone();
 
     let mut campaign = read.clone();
     let changed = campaign.advance(plan_id.clone(), Timestamp::now());
-    let written = if changed {
-        campaigns.replace_campaign(&read, &campaign).await
-    } else {
-        Ok(true)
+    let written = match session {
+        Some(session) => {
+            campaigns
+                .publish_session(
+                    &read,
+                    &campaign,
+                    session.manifest,
+                    session.required_org,
+                    session.requested,
+                )
+                .await
+        }
+        None if changed => campaigns.replace_campaign(&read, &campaign).await,
+        None => Ok(true),
     };
     match written {
         Ok(true) => {}
@@ -1261,15 +1331,53 @@ pub fn changed_under(before: &Campaign, current: &Campaign) -> bool {
     current.owner != before.owner || current.current_plan_id != before.current_plan_id
 }
 
-/// Refuse to file a plan into a locked or archived campaign, dry runs included.
-/// Checked before the filing, so a lock or archive that lands during one does
-/// not stop it.
+/// Refuse to file a plan document or a revision into a session campaign, or
+/// into a locked or archived campaign, dry runs included. Call this method
+/// before filing the plan. A later lock or archive does not stop a filing
+/// already in progress. Call [`advance`] to set the session campaign's current plan.
 pub fn require_active(campaign: &Campaign) -> Result<(), CampaignAdminError> {
+    require_not_session(campaign)?;
     require_unlocked(campaign)?;
     if campaign.state.is_active() {
         return Ok(());
     }
     Err(CampaignAdminError::Archived(campaign.campaign_id.clone()))
+}
+
+/// Reject session campaigns in operations that only support regular campaigns.
+pub fn require_not_session(campaign: &Campaign) -> Result<(), CampaignAdminError> {
+    if !campaign.is_session() {
+        return Ok(());
+    }
+    tracing::warn!(
+        campaign_id = %campaign.campaign_id,
+        "refused: the campaign is a session campaign"
+    );
+    Err(CampaignAdminError::SessionCampaign(
+        campaign.campaign_id.clone(),
+    ))
+}
+
+/// Get the session campaign for `user_id` in `org_id`. The organization owns it.
+/// This requires PostgreSQL. The first call creates the campaign. Later calls
+/// return it.
+pub async fn session_campaign(
+    campaigns: &dyn CampaignStore,
+    user_id: &UserId,
+    org_id: &OrgId,
+) -> Result<Campaign, CampaignAdminError> {
+    let candidate = Campaign::new_session(user_id.clone(), org_id.clone(), Timestamp::now())
+        .map_err(anyhow::Error::from)?;
+    let stored = campaigns.session_campaign(&candidate).await?;
+    if stored.campaign_id == candidate.campaign_id {
+        tracing::info!(
+            campaign_id = %stored.campaign_id,
+            %user_id,
+            %org_id,
+            "session campaign created"
+        );
+    }
+    Ok(stored)
 }
 
 /// Refuse a write a lock holds back: a cancel of the plan the campaign runs, or
@@ -3774,6 +3882,44 @@ mod tests {
             &manifest.job_ids,
         )
         .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ingest_into_refuses_a_session_campaign() -> anyhow::Result<()> {
+        let Some((dir, stores, _db)) = sql_stores().await? else {
+            return Ok(());
+        };
+        let session = session_campaign(
+            &*stores.campaigns,
+            &UserId::try_new("user_nightly")?,
+            &OrgId::try_new("org_nightly")?,
+        )
+        .await?;
+        let path = afm_mlx_plan(dir.path())?;
+
+        let outcome = ingest_into(
+            &stores,
+            settings(ModelCheck::none()),
+            &session.campaign_id,
+            PlanInput::Document(&path),
+            None,
+        )
+        .await;
+        assert!(
+            matches!(&outcome, Err(CampaignAdminError::SessionCampaign(id)) if *id == session.campaign_id),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            require(&*stores.campaigns, &session.campaign_id).await?,
+            session
+        );
+        assert!(
+            pipette_store::drain_plans(&*stores.plans, None)
+                .await?
+                .items
+                .is_empty()
+        );
         Ok(())
     }
 

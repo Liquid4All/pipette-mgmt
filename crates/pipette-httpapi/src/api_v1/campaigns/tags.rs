@@ -67,14 +67,18 @@ pub(crate) async fn campaign_tags(
         .map_err(|e| AppError::internal(e.context("failed to read the plan tags")))
 }
 
-/// Whether `caller` may tag `campaign`'s plans: it may file into the campaign,
-/// whatever its state, and the server keeps tags.
+/// The caller must have permission to file plans in the campaign.
+/// The server must have a tag store. The campaign cannot be a session campaign.
+/// The campaign state does not affect this check.
 pub(crate) async fn may_tag(
     state: &AppState,
     caller: Caller<'_>,
     campaign: &Campaign,
 ) -> Result<bool, AppError> {
-    if state.plan_tag_store.is_none() || !caller.rights.holds(UserPermission::SubmitPlans) {
+    if state.plan_tag_store.is_none()
+        || campaign.is_session()
+        || !caller.rights.holds(UserPermission::SubmitPlans)
+    {
         return Ok(false);
     }
     let member_of = user_org(state, &caller.user.user_id).await?;

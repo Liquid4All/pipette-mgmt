@@ -265,10 +265,9 @@ enum Command {
     /// under its own job's key in `submissions/incoming/`, so it takes no mutate
     /// lock.
     QueueMaintenance,
-    /// Rebuild the reverse tag index (`tags-index/by-tag/`) from the
-    /// authoritative forward tree, repairing any drift (e.g. from a crash
-    /// mid-write). Idempotent — safe to run any time. `queue-maintenance`
-    /// rebuilds the queue's eligibility index separately.
+    /// Delete the tags of clients whose record is gone. Idempotent, safe to
+    /// run any time. `queue-maintenance` rebuilds the queue's eligibility
+    /// index separately.
     Reindex,
     /// Flag clients so the next `queue-maintenance` run rebuilds their
     /// eligibility from scratch. Use it to repair stale eligibility.
@@ -323,13 +322,13 @@ enum Command {
     },
     /// Keep upstream dataset corpora servable: probe their upstreams, build
     /// missing artifacts, or compute a new catalog entry's pins. See
-    /// `docs/design/vl-spec-decode-dataset-delivery.md`.
+    /// `docs/dataset-delivery.md`.
     DatasetCache {
         #[command(subcommand)]
         action: DatasetCacheAction,
     },
     /// Manage the SQL database the records live on when `[database]` is set
-    /// (`docs/design/sql-record-store.md`).
+    /// (`docs/storage.md`).
     Db {
         #[command(subcommand)]
         action: DbAction,
@@ -4083,6 +4082,7 @@ async fn ingest_into_campaign(
                 | campaign_admin::CampaignAdminError::NoSuchPlan(_)
                 | campaign_admin::CampaignAdminError::CommitUnknown { .. }
                 | campaign_admin::CampaignAdminError::NoPlan(_)
+                | campaign_admin::CampaignAdminError::SessionCampaign(_)
                 | campaign_admin::CampaignAdminError::Archived(_)
                 | campaign_admin::CampaignAdminError::Locked { .. }
                 | campaign_admin::CampaignAdminError::TextTooLong(_)
@@ -4234,6 +4234,7 @@ fn revision_error(e: campaign_admin::CampaignAdminError, retry: &str) -> anyhow:
         | campaign_admin::CampaignAdminError::NoSuchPlan(_)
         | campaign_admin::CampaignAdminError::CommitUnknown { .. }
         | campaign_admin::CampaignAdminError::NoPlan(_)
+        | campaign_admin::CampaignAdminError::SessionCampaign(_)
         | campaign_admin::CampaignAdminError::Archived(_)
         | campaign_admin::CampaignAdminError::Locked { .. }
         | campaign_admin::CampaignAdminError::TextTooLong(_)
@@ -4534,6 +4535,7 @@ async fn handle_campaign_action(
             let mut rows: Vec<Campaign> = listing
                 .items
                 .into_iter()
+                .filter(|campaign| !campaign.is_session())
                 .filter(|campaign| filter.as_ref().is_none_or(|want| campaign.owner == *want))
                 .collect();
             if rows.is_empty() {
@@ -10617,6 +10619,7 @@ mod tests {
                 state_note: None,
                 created_at: now,
                 updated_at: now,
+                session_of: None,
             })
             .await?;
         let state = |state: CampaignState, note: Option<&str>| CampaignAction::State {
@@ -11059,6 +11062,7 @@ runtimes = [{{ type = "llamacpp_cli_stock_tools", source = "github_release", rep
             state_note: None,
             created_at: now,
             updated_at: now,
+            session_of: None,
         };
         stores.campaigns.put_campaign(&campaign).await?;
 
@@ -13424,30 +13428,33 @@ runtimes = [{{ type = "llamacpp_cli_stock_tools", source = "github_release", rep
         .await?;
         assert_eq!(stored_names(&stores.clients, &id).await?, ["perform_work"]);
 
-        handle_permission_action(
-            PermissionAction::Add {
-                tag: None,
-                args: vec!["c-one".into(), "submit_results".into()],
-            },
-            stores.clients.clone(),
-            stores.tags.clone(),
-        )
-        .await?;
-        assert_eq!(
-            stored_names(&stores.clients, &id).await?,
-            ["perform_work", "submit_results"]
-        );
-
-        handle_permission_action(
-            PermissionAction::Remove {
-                client_id: ClientId::try_new("c-one")?,
-                permissions: vec!["submit_results".into()],
-            },
-            stores.clients.clone(),
-            stores.tags.clone(),
-        )
-        .await?;
-        assert_eq!(stored_names(&stores.clients, &id).await?, ["perform_work"]);
+        for (name, expected) in [
+            ("submit_results", ["perform_work", "submit_results"]),
+            ("host_sessions", ["host_sessions", "perform_work"]),
+        ] {
+            for (verb, expected_names) in [
+                ("add", expected.as_slice()),
+                ("remove", &["perform_work"][..]),
+            ] {
+                let cli = Cli::try_parse_from([
+                    "pipette-mgmt",
+                    "clients",
+                    "permission",
+                    verb,
+                    id.as_str(),
+                    name,
+                ])?;
+                let Command::Clients {
+                    action: ClientAction::Permission { action },
+                } = cli.command
+                else {
+                    anyhow::bail!("expected a client permission command");
+                };
+                handle_permission_action(action, stores.clients.clone(), stores.tags.clone())
+                    .await?;
+                assert_eq!(stored_names(&stores.clients, &id).await?, expected_names);
+            }
+        }
 
         handle_permission_action(
             PermissionAction::Set {
@@ -13600,6 +13607,60 @@ runtimes = [{{ type = "llamacpp_cli_stock_tools", source = "github_release", rep
         Ok(())
     }
 
+    #[rstest]
+    #[case::open_sessions("open_sessions")]
+    #[case::open_any_sessions("open_any_sessions")]
+    #[case::cancel_any_sessions("cancel_any_sessions")]
+    #[tokio::test]
+    async fn user_session_permission_commands_round_trip(#[case] name: &str) -> anyhow::Result<()> {
+        let (_dir, stores) = user_stores()?;
+        let auth = stores.users.clone();
+        let cli = Cli::try_parse_from(["pipette-mgmt", "users", "create", "op@example.com"])?;
+        let Command::Users { action } = cli.command else {
+            anyhow::bail!("expected a user command");
+        };
+        handle_user_action(action, stores).await?;
+        let user_id = auth
+            .list_users()
+            .await?
+            .pop()
+            .context("the account must exist")?
+            .user_id;
+
+        let initial = auth
+            .get_user_permissions(&user_id)
+            .await?
+            .context("the new account must have its personal organization grants")?;
+        let mut granted = initial.names();
+        assert!(!granted.contains(&name));
+        granted.push(name);
+        granted.sort_unstable();
+
+        for (verb, expected) in [("add", granted), ("remove", initial.names())] {
+            let cli = Cli::try_parse_from([
+                "pipette-mgmt",
+                "users",
+                "permission",
+                verb,
+                user_id.as_str(),
+                name,
+            ])?;
+            let Command::Users {
+                action: UserAction::Permission { action },
+            } = cli.command
+            else {
+                anyhow::bail!("expected a user permission command");
+            };
+            handle_user_permission_action(action, auth.clone()).await?;
+            let stored = auth
+                .get_user_permissions(&user_id)
+                .await?
+                .context("the permission set must exist")?;
+            assert_eq!(stored.names(), expected);
+        }
+        Ok(())
+    }
+
     /// A group's names are normalized on the way to storage.
     #[rstest]
     #[case::org_member(
@@ -13612,8 +13673,9 @@ runtimes = [{{ type = "llamacpp_cli_stock_tools", source = "github_release", rep
     )]
     #[case::server_admin(
         PermissionGroupFlags { org_member: false, org_admin: false, server_admin: true },
-        &["cancel_any_plans", "edit_any_catalog", "manage_any_clients", "manage_any_orgs",
-          "read_any_clients", "read_any_plans", "submit_any_plans"]
+        &["cancel_any_plans", "cancel_any_sessions", "edit_any_catalog", "manage_any_clients",
+          "manage_any_orgs", "open_any_sessions", "read_any_clients", "read_any_plans",
+          "submit_any_plans"]
     )]
     #[tokio::test]
     async fn a_permission_group_assigns_the_names_it_promises(

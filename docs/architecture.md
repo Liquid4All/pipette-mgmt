@@ -49,7 +49,7 @@ One binary, `pipette-mgmt`, runs as these processes:
 6. **Warehouse.** `process-submissions` appends the metric rows to
    `warehouse/results/`, writes eval samples to
    `warehouse/eval_sample_results/`, and archives the body to
-   `submissions/processed/` ([storage.md §5](storage.md#5-warehouse-contract)).
+   `submissions/processed/` ([warehouse.md §1](warehouse.md#1-warehouse-contract)).
 
 A submission's location is its state: no field inside the JSON records it.
 

@@ -5,12 +5,6 @@ namespace and counts the clients behind each one. Write a job's `requires` set
 from this vocabulary rather than from memory. A flag that no client reports
 matches nobody.
 
-**A user route.** The route requires `read_clients` or `read_any_clients`
-([fleet disclosure](../devices.md#fleet-disclosure)). The
-answer covers every client record, so a caller that reads it learns which
-devices exist, one flag at a time. The server rejects an `ev1_…` client
-identifier during header validation, before the permission check.
-
 The route returns one aggregate. It takes no `limit` and no `cursor`, so the
 [pagination](../../httpapi.md#13-pagination) convention does not apply to it.
 
@@ -48,5 +42,3 @@ vocabulary is incomplete. The server logs each skipped record.
 |--------|------|
 | 200 | The vocabulary, `CapabilityVocabulary` |
 | 400 | `status` is invalid |
-| 401 | Missing or invalid auth headers, or an `X-Client-Id` that is not a `user_…` |
-| 403 | Caller holds neither `read_clients` nor `read_any_clients` |

@@ -58,8 +58,9 @@ carries `campaign_id`, `name`, `owner`, `created_at`, `updated_at` and:
 
 - `current_plan_id`: the plan the campaign runs. Only a filing sets it, so it
   names a plan this campaign minted, though possibly one an older build
-  deleted. It is absent only on a record from before every campaign was created
-  with a plan, which runs nothing. Each plan's `previous_plan_id` leads back
+  deleted. A [session campaign](#session-campaigns) has no `current_plan_id`
+  until its first session. Some older records also omit this field.
+  Each plan's `previous_plan_id` leads back
   through what the campaign ran
   ([`GET …/plans`](campaigns/list_campaign_plans.md)).
 - `labels`: free `key: value` pairs to group and filter by, on the rules of an
@@ -134,6 +135,62 @@ minted UUIDv7 under a `campaign_` prefix, so a caller that can name one was give
 it, and the refusal tells them the true thing: a write to the record of one its
 organization owns is refused as needing `submit_plans` or `manage_orgs`, and
 any other as belonging to another owner.
+
+## Session campaigns
+
+A **session campaign** holds the interactive sessions of one account. Each
+account has one session campaign in its organization, and that organization
+owns it. When the account files its first session, the server creates a
+campaign named `sessions`. The account does not choose its session campaign.
+
+Session filing requires the PostgreSQL record store configured in `[database]`.
+The filesystem and S3 record backends reject session filing.
+
+A session is a plan in a session campaign. The organization's plan read
+permissions apply to that plan.
+
+- A member who holds `read_plans` reads the sessions of every member of the
+  organization.
+- `read_any_plans` reads every session.
+- The account that opened a session cancels it while it holds
+  `open_sessions`. `cancel_any_sessions` cancels every session
+  ([sessions](sessions.md#who-may-do-what)).
+
+The `submitted_by` of a session plan identifies its opener. An account with
+`open_sessions` can read and cancel the sessions it opened.
+
+These routes return `409` for session campaigns.
+
+- the routes that file a plan document or a revision: `POST …/plans`,
+  `POST …/variants`, `PUT …/document`, `POST …/rerun`, `POST …/recalculate`
+  and `POST …/revert`, dry runs included
+- the reads that start a revision: `GET …/variants` and `GET …/document`
+- `POST …/tags`
+- the writes to the record: `PATCH`, `PUT …/owner` and `DELETE`
+- the plan cancel of a session plan, `POST /api/v1/plans/{plan_id}/cancel`
+
+The `pipette-mgmt campaigns` commands reject attempts to file a plan in a
+session campaign. Operators can still edit the campaign record through the CLI.
+
+The [campaign overview](campaigns/get_campaign_overview.md) reports `false`
+for the following fields. The console hides the corresponding actions.
+
+- `may_administer`
+- `may_edit_variants`
+- `may_rerun`
+- `may_tag`
+
+**The campaign listings leave it out.** [`GET /api/v1/campaigns`](campaigns/list_campaigns.md),
+with or without `plan_id`, and the campaigns of an
+[organization overview](orgs/get_org_overview.md) show no session campaign.
+`pipette-mgmt campaigns list` also omits session campaigns.
+[`GET /api/v1/campaigns/{id}`](campaigns/get_campaign.md) returns a session
+campaign by ID under the existing read permissions.
+
+**No policy files a session again.** A session campaign joins no
+[campaign group](campaign-groups.md), so no group policy reads its plans or
+re-runs its jobs. The queue also keeps each session failure final
+([results](../queue.md#results)).
 
 ## Filing a plan document
 
@@ -368,31 +425,21 @@ it is an `uncatalogued_model` warning.
 
 ### Response `201 Created`
 
-The ingest report, `PlanFiled`
-([the OpenAPI document](../httpapi.md#15-the-openapi-document)), minus the per-input merge detail
-`campaigns ingest` prints. Its `job_ids` maps each job's index in the expansion,
-as a decimal string, to the `job_id` it landed on, in expansion order; two
-indices that describe one cell map to one `job_id`. `plan_warnings` answers the
-filer about its own document, so every tier reads it here;
-[`GET /api/v1/plans/{plan_id}`](plans/get_plan.md) shows them at the
-full tier only.
-
-Each `warnings` entry covers one group of jobs, lists their job ids, and names
-its `kind`: a `fleet` warning when no *working* client (registered, approved,
-holding `perform_work`) matches the group's requirements, one per distinct
-requirement set (all six eligibility clauses), and an `uncatalogued_model` one,
-per model, when the model has no entry in the model parameter table
-([model params](model-params.md)). A kind
-this build does not know, which a later build wrote, is reported as written,
-its message withheld as a `fleet` message is.
+The ingest report, `PlanFiled`, minus the per-input merge detail
+`campaigns ingest` prints. `plan_warnings` answers the filer about its own
+document, so every tier reads it here;
+[`GET /api/v1/plans/{plan_id}`](plans/get_plan.md) shows them at the full tier
+only. A `fleet` warning covers one requirement set that no *working* client
+(approved, holding `perform_work`) matches.
 
 **The `fleet` warning text follows the caller's tier.** A user holding
 `read_clients` or `read_any_clients` reads it whole. Every other caller reads
 the withheld tier: the server rebuilds each `fleet` message from the number of
 job ids (`1 job matches no working client`) and drops the requirement set. A
-warning of another kind describes the caller's own jobs, so every caller reads
-its message as ingestion wrote it. Read `fleet_detail` to tell the two forms
-apart; [fleet disclosure](devices.md#fleet-disclosure) lists
+kind this build does not know gets the same treatment, since it may describe
+the fleet. A warning of another known kind describes the caller's own jobs, so
+every caller reads its message as ingestion wrote it. Read `fleet_detail` to
+tell the two forms apart; [fleet disclosure](devices.md#fleet-disclosure) lists
 every surface that carries the tier.
 
 **This response reports the count, not the itemization.** `merged_job_count`
@@ -406,12 +453,6 @@ minted it. A submitter that parses the ids sees which indices landed on a job
 minted before the request. That is the same overlap the `merges` array names. To
 withhold it, the server would have to answer with per-plan alias ids, which
 changes every endpoint that takes a `job_id`.
-
-To run every cell independently, set `merge_duplicates = false` at the top level
-of the plan document
-(see [the plan document](#the-plan-document)).
-That flag governs what this plan joins. A later plan can still join the jobs it
-mints.
 
 A warning does not fail the submission. The jobs stay in the queue. A client
 that matches them can register afterward. Track the plan with
@@ -430,12 +471,8 @@ The dry run of the same document answers `200`. Each request to HuggingFace
 takes a request permit, as a submission does. When HuggingFace answers `429`,
 the dry run answers `429`, as a submission does.
 
-The body is `PlanDryRun`
-([the OpenAPI document](../httpapi.md#15-the-openapi-document)): the job bodies, the planner's warnings, and
-what the submission does for each gated model. A gated model appears in its
-HuggingFace form without the token, and two tokens for one model give one
-`imports` entry. A dry run runs no fleet match and reads no model parameter table, so it carries no
-`warnings`.
+The body is `PlanDryRun`. A dry run runs no fleet match and reads no model
+parameter table, so it carries no `warnings`.
 
 **A progress stream answers `200 OK`.** Send `Accept: application/x-ndjson` to
 get it. The header opts in if one of its media ranges is
@@ -685,17 +722,43 @@ superseded plan
 ### Catalog names
 
 Catalog names in `runtimes`, and model selectors in `models`, resolve in the
-campaign owner's organization and the global catalog before expansion. A filing
-route answers `400` for a name that is unknown or tombstoned. It also answers
-`400` for a runtime name with no member that the catalog offers to every
-admitted device. The server skips the offer rule when a runtime name includes
-`::flavor`. A model selector must be complete,
-`name::format::quantization`. The server answers `400` for an incomplete model
+campaign owner's organization and the global catalog before expansion. A name
+may be qualified, `global/<name>` or `<org-slug>/<name>`, in the grammar of
+[`GET /api/v1/descriptor-catalog/names`](descriptor-catalog/lookup_descriptor_names.md).
+A filing route answers `400` for a name that is unknown or tombstoned.
+
+A bare runtime name selects one member: the first in entry order that has an
+offer rule which the variant's `requires`, or one of its listed clients, could
+satisfy. The server checks only that member and answers `400` when the catalog
+does not offer it to every admitted device. It never tries a later member, so
+add a `requires` clause or name the member with `::flavor`. The server skips
+the offer rule when a runtime name includes `::flavor`.
+
+A model selector must be complete, `name::format::quantization`. Ingestion
+never selects a quantization, because the quantization changes the
+measurement. The server answers `400` for an incomplete model
 selector, and for a selector whose member has no compatible runtime in its
 variant. A hidden name adds a plan warning.
 
+Administrative catalog permissions do not widen the scope. The offer check
+reads the variant's `requires` and the flags of each listed client that
+`exclude_clients` does not name; it does not read `excludes` or `not_all_of`,
+so select a member with `::flavor` when those clauses narrow the devices.
+
+The server also answers `400` for:
+
+- a model selector whose member names a vault resource the filer cannot read;
+- a model selector in `runtimes`, or a runtime name in `models`;
+- an iOS app runtime name (`llamacpp_ios_pipette`, `mlx_ios_pipette`,
+  `onnx_genai_ios_pipette`) when a listed client lacks its build flag
+  `runtime:descriptor:<digest>`, or a variant with `requires` leaves it out;
+  the refusal names the flag;
+- any name on a server with no descriptor catalog.
+
 For each replacement, the server writes the qualified name and the member key
-in a `# catalog name at filing:` comment. At the full fleet-detail tier, the
+in a `# catalog name at filing:` comment. The comments survive gated-model
+rewrites; a variant edit rewrites the whole document and can drop them. At the
+full fleet-detail tier, the
 response returns the stored plan in `document`. The plan includes the catalog
 and gated-model rewrites. The withheld tier omits `document`. A dry run returns
 `document` and stores nothing. The server removes the model tokens from that

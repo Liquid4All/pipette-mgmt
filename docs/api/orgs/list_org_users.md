@@ -12,5 +12,4 @@ row carries.
 |--------|------|
 | 200 | The organization's members, in one page |
 | 400 | `org_id` is neither an organization id nor a handle |
-| 403 | The caller holds no `read_orgs` |
 | 404 | No such organization, or, under the bare `read_orgs`, any organization other than the caller's own ([who may do what](../orgs.md#who-may-do-what)) |

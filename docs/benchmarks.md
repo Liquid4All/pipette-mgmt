@@ -3,16 +3,16 @@
 Each benchmark is a single entry in the catalog identified by a `benchmark_id`
 that encodes the type and its parameters (e.g. `prefill_throughput_256`,
 `decode_throughput_128_256`, `eval_ifstruct_release_v1_0`,
-`vl_throughput_384x512_32_128`). Benchmarks are defined as TOML files in
+`vl_throughput_384x512_32_128`). The server loads benchmark TOML files from
 `{data_dir}/benchmarks/{benchmark_id}.toml`: one file per entry, loaded at
 startup. Clients discover benchmarks via the API and submit their measured
 values.
 
 The benchmark catalog is public. Anyone can browse it without authentication,
-except for the entries an organization keeps to itself
-([§1.1](#11-private-benchmarks)). Submitting results requires an approved
-client. See [authentication.md §4](authentication.md#4-access-matrix) for the
-access rules.
+except for [organization-private entries](#11-private-benchmarks) and the
+[built-in session entry](#215-session). Submitting results requires an
+approved client. See [authentication.md §4](authentication.md#4-access-matrix)
+for the access rules.
 
 See [`examples/benchmarks/`](../examples/benchmarks/) for ready-to-use TOML files.
 The ASR entries are not among them: they live in the deployment's catalog
@@ -45,7 +45,7 @@ require a model with a vision encoder.
 **VL Speculative Decoding** (2.8) requires a vision-language model with a
 vision encoder, and a drafter to run with speculation on. Its workload is a real
 image + text corpus the client downloads from mgmt, served only while its
-upstream still backs the pin (see [§2.8.1](#281-the-dataset-object)).
+upstream still backs the pin (see [dataset-delivery.md](dataset-delivery.md)).
 **VLM Eval** (2.9) applies to any vision-language model: like text Eval, the
 server provides the prompts (including images), and scoring happens
 server-side.
@@ -77,58 +77,18 @@ parameter_dataset_name = "v3"
 parameter_max_tokens = 4096
 ```
 
-**Who is served them.** `GET /benchmarks` and `GET /benchmarks/{benchmark_id}`
-(and their `/api/v2` twins) serve the public catalog to everyone, and to a request
-**signed by a principal of the organization** its own entries as well: an
-approved client the organization owns, or an active user who belongs to it
-([httpapi.md §2.5](httpapi.md#25-get-benchmarks)). To
-everyone else, an unsigned request included, the entry does not exist: it is
-absent from the listing and its id is a `404`. `GET /datasets/{benchmark_id}`
-applies the same rule to the corpus, so a private `vl_spec_decode` entry's
-dataset is as private as its definition. On the wire a private entry carries
-`org_id` beside its parameters, so a member can tell its own entries from the
-public ones; a public entry carries no such field.
-
-**Read per request.** The public catalog is loaded at startup and cached; an
-organization's entries are read from its keyspace on each request that reaches
-them, so a write is served on the next read with nothing to invalidate.
-
-**Who curates them.** The organization's administrators, over HTTP or in the
-app, and the host with `pipette-mgmt orgs benchmarks` ([cli.md](cli.md)). The
-routes and who may call them are in
-[Organizations: Private benchmarks](api/orgs.md#private-benchmarks). A definition is
-held to the same checks a file is at load, so what could not be served cannot
-be written.
-
-**One id, one entry.** A private entry may not take an id the public catalog
-holds, nor one another organization keeps: either write is refused with `409`.
-The public entry is what would be served, and the server's own passes (below)
-must resolve every id to exactly one definition. Benchmark ids are one namespace
-across organizations, as handles are, so the first writer keeps an id. An entry
-planted behind the routes' back under a public id is dropped with a warning,
-and an id two organizations hold resolves to neither server-side.
-
-**No misleading prefix.** A private id is named freely, but one that starts
-with a type's prefix (`decode_throughput…`, `eval_…`) must be that type, or the
-write is refused with `400`. Readers with only the id type it by that prefix:
-a client, and the read of a plan filed before its manifest recorded
-`benchmark_types`.
-
-Nor may a private entry pin a dataset another organization's entry pins, unless
-a public entry pins it too. `GET /datasets/{benchmark_id}` serves the artifact
-by the digest its entry pins, so a second organization's pin would be served
-the first organization's copy. A private entry that pins a public entry's
-digest must pin the same dataset, and an asr_eval entry state the same
-`parameter_sample_count`: the probe and build follow the public pin of a
-digest, whatever a private entry says. Nor may an `eval`, `vlm_eval` or
-`asr_eval` entry name the evals-server eval and dataset (`parameter_eval_id`
-and `parameter_dataset_name`, or the task and `parameter_dataset_version`)
-another organization's entry names, unless a public entry names them too: the
-evals server serves and scores samples by name alone, so the second entry would
-read the first organization's prompts and answer key. Each of these writes is
-refused with `409`. Those names must each be one plain path segment (letters, digits,
-`.`, `_` and `-`, starting with a letter or digit), so no other spelling of
-them reaches the same samples; any other is refused with `400`.
+**Who is served them, and how it is curated.** A request signed by a principal
+of the organization is served its entries beside the public catalog, read on
+each request; to everyone else they do not exist
+([httpapi.md §2.5](httpapi.md#25-get-benchmarks),
+[§2.6](httpapi.md#26-get-benchmarksbenchmark_id)). The organization's
+administrators curate them over HTTP or in the app, and the host with
+`pipette-mgmt orgs benchmarks` ([cli.md](cli.md));
+[Organizations: Private benchmarks](api/orgs.md#private-benchmarks) has the
+routes, and [`put_org_benchmark`](api/orgs/put_org_benchmark.md) the write
+refusals. An entry planted behind the routes' back under a public id is dropped
+with a warning, and an id two organizations hold resolves to neither
+server-side.
 
 **Its work runs like a public benchmark's.** Every surface that resolves a
 `benchmark_id` reads the keyspace, scoped to who is asking:
@@ -422,23 +382,11 @@ submission to its own last token. `total_time_ms` is the mean **per request**,
 not the batch's wall clock; the aggregate rate follows from
 `parameter_batch_size / total_time_ms` downstream.
 
-On `llama-server`, iOS llama.cpp and iOS ONNX GenAI the last token is
-sampled without being decoded, so N tokens take N - 1 decode passes after the
-prefill, which yields the first. iOS MLX runs N decode passes after the
-prefill's token, so its rows read about one decode step higher.
-
 **Includes**: prompt tokenization, the prefill, the decode passes after the
-first token, KV-cache management and runtime scheduling overhead. The clients
-send the prompt as text: a server tokenizes it, and detokenizes the reply,
-inside the span. The in-process iOS llama.cpp, MLX and AFM engines tokenize
-inside their window; llama.cpp and MLX detokenize nothing, while AFM streams
-text, so it detokenizes inside its window.
-**Excludes**: model loading. iOS ONNX GenAI tokenizes the prompt once before
-the repetitions and starts its clock at `appendTokens`, so its window leaves
-out tokenizing and building the generator.
-
-iOS llama.cpp rows from earlier client builds decoded the last token too, so
-they read one decode step higher; `client_version` tells them apart.
+first token, KV-cache management and runtime scheduling overhead.
+**Excludes**: model loading. Each client's window, and the builds whose rows
+read one decode step higher, are in the clients'
+[end-to-end-latency.md](https://github.com/Liquid4All/pipette-clients/blob/main/docs/methodology/end-to-end-latency.md).
 
 #### Submission fields
 
@@ -777,12 +725,12 @@ ones (which are almost always counted as wrong). Consumers that want
 an "accuracy over samples that could actually be evaluated" rate
 compute it themselves from the `samples_failed` key in the warehouse
 row's `eval_metadata` column (see
-[storage.md § Per-run metadata](storage.md#per-run-metadata-eval_metadata)).
+[warehouse.md § Per-run metadata](warehouse.md#per-run-metadata-eval_metadata)).
 
 Scoring also produces per-sample results (prompt, completion,
 correct/incorrect, and the `failed` / `failed_reason` columns derived from
 `stop_reason`) stored as Parquet. See
-[storage.md § Eval sample results](storage.md#6-eval-sample-results-contract).
+[warehouse.md § Eval sample results](warehouse.md#2-eval-sample-results-contract).
 
 ---
 
@@ -833,38 +781,16 @@ repo's `docs/methodology/vl-image-tokens.md`.
    Record timings and repeat (see [Common rules](#common-rules)).
 
 `prompt_ms` runs from the start of prompt processing to the first generated
-token, so it covers the vision encoding and the LLM prefill. On MLX it also
-covers the image's upload, decode and preprocessing, which the llama.cpp
-runtimes leave out. `predicted_ms` covers all `parameter_decode_tokens` decode
-steps, as
-`decode_time_ms` does ([§2.2](#22-decode-throughput)). A clock that starts at
-the first generated token (llama-server's `predicted_ms`, a stream's
-first-to-last interval) spans one step fewer, so the desktop llama.cpp and MLX
-clients scale it by `parameter_decode_tokens / (parameter_decode_tokens - 1)`
-before submitting, and fail a cell with fewer than 2 decode tokens. Desktop
-rows from earlier client builds are not scaled: their `decode_throughput` reads
-high by that ratio (1.6% at 64 tokens, 6.7% at 16) and their `e2e_latency` low
-by one decode step; `client_version` tells them apart.
-The iOS and Android apps time every step.
+token, so it covers the vision encoding and the LLM prefill. `predicted_ms`
+covers all `parameter_decode_tokens` decode steps, as `decode_time_ms` does
+([§2.2](#22-decode-throughput)): a client whose clock starts at the first token
+scales it by `parameter_decode_tokens / (parameter_decode_tokens - 1)` and
+fails a cell with fewer than 2 decode tokens.
 
 `total_time_ms`, where a client sends it, is the request's whole span on the
-client's clock, as in [§2.3](#23-end-to-end-latency). Its ends depend on the
-client:
-
-- **llama.cpp CLI**: from the send, once the request's body is encoded, to the
-  arrival of the whole reply, which is not streamed.
-- **MLX**: from the send to the streamed chunk that carries `finish_reason`.
-- **iOS**: from building the synthetic frames, tokenizing them with the text
-  and preprocessing the image, to the sample of the last token, where
-  `llama-server` ends a request.
-- A client that does not time the request sends no `total_time_ms`.
-
-**`total_time_ms` includes**: text tokenization, the image's decode and
-preprocessing, the vision encoding, the prefill and the decode steps up to the
-last sample, and on the desktop clients the server's request handling.
-**Excludes**: model loading, the warm-up, and on the desktop clients building
-the synthetic image; iOS fills its frames inside the span, in place of the
-server's PNG decode.
+client's clock, as in [§2.3](#23-end-to-end-latency). Each client's window,
+and the unscaled rows of earlier builds, are in the clients'
+[vl-throughput.md](https://github.com/Liquid4All/pipette-clients/blob/main/docs/methodology/vl-throughput.md).
 
 It is measured, never `prompt_ms + predicted_ms`, and the sum can exceed it:
 `predicted_ms` counts a decode step the span does not hold. It covers all
@@ -902,19 +828,11 @@ and `model_quant` remain lossy convenience fields for grouping/display.
 A failed row, and a row from a client that does not time the span, has no
 `end_to_end_latency`. Rows scored by earlier server versions carry `e2e_latency`
 instead: `prompt_ms + predicted_ms`, a sum of two phase timings rather than a
-measured span. Against that sum, the span:
-
-- on llama-server adds the request handling and image preprocessing that run
-  outside the server's timers, less one decode step, so it can read above or
-  below the sum;
-- on MLX, whose `prompt_ms` already starts at the send, is lower by about one
-  decode step;
-- on iOS adds building the frames, tokenizing and preprocessing, less one
-  decode step.
-
-How large the llama-server gap is, by image size and server flags, is in the
-clients repo's
+measured span. How the span differs from that sum on each client is in the
+clients'
 [vl-throughput.md](https://github.com/Liquid4All/pipette-clients/blob/main/docs/methodology/vl-throughput.md#end-to-end-latency).
+A desktop row whose client did not yet scale `predicted_ms` has an
+`e2e_latency` one decode step low.
 
 The measured token counts are **observations, not metrics**: they are
 model-dependent workload facts (a 512px image is ~258 tokens on one encoder,
@@ -937,20 +855,6 @@ different workload. Compare them within one `benchmark_type`:
 | `prefill_throughput` | `prompt_tokens` over `prompt_ms`: image and template tokens counted, the encoder's time included | `parameter_prefill_tokens` over the prefill: the user's text alone |
 | `decode_throughput` | decodes after the image and text prompt, whose length is model-dependent | decodes after `parameter_prefill_tokens` of text ([§2.2](#22-decode-throughput)) |
 | `end_to_end_latency` | `total_time_ms`, one span on the client's clock: image preprocessing, vision encoding and a model-dependent prompt included | `end_to_end_latency` ([§2.3](#23-end-to-end-latency)): `total_time_ms`, one span from submission to the last token over exactly `parameter_prefill_tokens` of text |
-
-Both `end_to_end_latency` spans start at the send, or on iOS at the prompt's
-preparation, and end at the last token's sample, so between them the image's
-cost shows: its preprocessing, encoding and prefill. Their windows differ in
-three ways:
-
-- On the llama.cpp CLI the text request is streamed and stops at its final
-  chunk, while the VL reply is not streamed and stops once it has all arrived.
-- The desktop VL span holds the server rendering the chat template, which the
-  text requests do not run.
-- The iOS VL span starts at building the synthetic frames, the text span at
-  tokenizing the prompt.
-
-Android sends no `total_time_ms`, so its VL rows have no `end_to_end_latency`.
 
 `vl_throughput` has no `parameter_batch_size`: every row is one request in
 flight, the text benchmarks' reference procedure (an id without `_bs<n>`).
@@ -983,6 +887,11 @@ An entry without `parameter_decode_tokens` keeps the body, `ETag` and
 no `decode_tokens` against an entry that sets one is refused: the client
 predates the field and decoded one token.
 
+The catalog's `text1024` cells are the main footprint measure, because the
+language model's KV cache sits beside the vision encoder. The `text0` cells
+(256 and 512 pixels) are a baseline that isolates the encoder and the
+image-token KV cost.
+
 #### Execution
 
 1. Load the VL model with the target quantization (both LLM weights and vision
@@ -996,48 +905,14 @@ predates the field and decoded one token.
 4. Record the peak of each pool, as [Peak Memory Usage](#24-peak-memory-usage)
    does: one run, no repetitions, observed peaks rather than deltas.
 
-Compared with a `max_memory_usage` row of the same model, a `vl_max_memory` row
-from the llama.cpp CLI differs in:
-
-- **The workload driver.** `llama-bench` has no multimodal path, so the llama.cpp
-  CLI drives `llama-server`. The CLI adds no server flags of its own for this
-  cell: the plan picks them through the cell's typed `no_cache` and its `raw`.
-  The server's HTTP stack and threads add to the peak.
-- **The resident projector.** The mmproj is loaded on top of the LLM weights,
-  so its precision, recorded in `model_descriptor`, moves the peak.
-- **The image encode.** The vision encoder's compute buffers, sized by the
-  image, sit on top of the LLM's.
-- **The context margin.** Unless the cell pins `ctx_size`, the context carries a
-  small margin for the chat template and the image markers, and where the
-  client cannot count an image's tokens it sizes from an over-estimate, so the
-  KV cache can hold a bounded excess.
-- **The host counter on Android and Linux** is swap-aware, as in the text cell.
-  Older VL rows report resident memory alone (`VmHWM`), so a VL row that
-  swapped reads lower than a current one; `client_version` tells them apart.
-
-A typed `no_cache = true` renders `--no-cache-prompt`, `--ctx-checkpoints 0`
-and `--parallel 1`; `--fit off` comes only from the cell's `raw`. So a row
-holds what the text cell's `llama-bench` holds (one sequence, no context
-checkpoints, no fit pass) only when its plan sets both:
-
-```toml
-no_cache = true
-raw = ["--fit", "off"]
-```
-
-A slot or checkpoint count in `raw` replaces the one `no_cache` renders. With
-fit off, a model too large for a discrete GPU fails to load. Builds before b7410
-reject `--fit`, so a plan pinning one leaves it out of `raw` and its rows keep
-the fit pass, and builds up to b7432 read `--parallel 1` as unset and still
-open the server's default slots. Each row's `runtime_flags` records `no_cache`
-and `raw`, so rows split on `runtime_flags`, not only on `client_version`. With
-all three flags against none, the peak on Apple Silicon moves by -36 to +52 MiB
-depending on the model; on a discrete NVIDIA GPU host the host figure reads up
-to about 55 MiB lower and the GPU figure up to 60 MiB lower. The clients repo's
-[server flags](https://github.com/Liquid4All/pipette-clients/blob/main/docs/methodology/vl-max-memory.md#server-flags)
-gives the shift per flag and model. Rows from earlier client builds whose plan
-set `no_cache` ran without `--parallel 1`, so `client_version` still tells them
-apart.
+A `vl_max_memory` row from the llama.cpp CLI runs on `llama-server`, since
+`llama-bench` has no multimodal path, with the projector resident and the
+image's encoder buffers on top, so it differs from a `max_memory_usage` row of
+the same model. The differences, and the server flags that bring the two
+closer, are in the clients' vl-max-memory.md linked above; each row's
+`runtime_flags` records the flags. Older VL rows report resident memory alone
+(`VmHWM`), so a VL row that swapped reads lower than a current one;
+`client_version` tells them apart.
 
 The Android app does not run this benchmark.
 
@@ -1057,25 +932,24 @@ since the vision encoder / projector precision it records changes resident size.
 
 ---
 
-## 2.8. VL Speculative Decoding
+### 2.8. VL Speculative Decoding
 
 The DSpark speculative-decoding benchmark: one vision-language model decodes a
 real multimodal corpus, and the run produces **one row**. What a drafter buys is
-measured by running the same benchmark twice over the same corpus, once with a
-regular model (speculation off) and once with a spec-decoding model
-(speculation on). The two rows are stored separately; **the server computes
-nothing across them**. Pairing them, and the speedups and identity check that
-come out of a pair, is analysis over the warehouse, described in
-[methodology § Analysis outside the server](methodology/vl-spec-decode.md#2-analysis-outside-the-server).
+measured by running the same benchmark twice over the same corpus, speculation
+off and on. The two rows are stored separately and **the server computes
+nothing across them**: pairing them, the speedups and the identity check are
+analysis over the warehouse
+([methodology](methodology/vl-spec-decode.md#2-analysis-outside-the-server)).
 
 The device submits counters and the server derives per-row metrics from them;
-no model output leaves the device. What to count and the run hygiene are the
+no model output leaves the device. How a client runs the traversal (order,
+warm-up per slot, the readiness gate, forward counts per runtime) is the
 clients repo's
-[methodology/vl-spec-decode.md](https://github.com/Liquid4All/pipette-clients/blob/main/docs/methodology/vl-spec-decode.md);
-the rationale is in [design notes](design/vl-spec-decode.md).
-
-One run end to end. The client downloads the corpus from mgmt, which serves a
-cached repack only while its upstream still backs the pin:
+[methodology/vl-spec-decode.md](https://github.com/Liquid4All/pipette-clients/blob/main/docs/methodology/vl-spec-decode.md).
+The `vl_` prefix is that of `vl_throughput`; the name says speculation though
+half its rows do not speculate, because the run with speculation off is the
+baseline of the same measurement.
 
 ```mermaid
 sequenceDiagram
@@ -1115,284 +989,120 @@ sequenceDiagram
     M->>M: write metric rows to the warehouse
 ```
 
-### 2.8.1. The `dataset` object
+#### 2.8.1. The `dataset` object
 
-The upstream owns the corpus. The catalog pins where it lives and what it must
-hash to; mgmt repacks it into one format and serves the result from a cache, but
-**only while the latest upstream probe found the upstream still publishing the
-pinned content**. The mechanism is described in
-[design/vl-spec-decode-dataset-delivery.md](design/vl-spec-decode-dataset-delivery.md).
-This section is the `vl_spec_decode` corpus, a git upstream; a `vlm_eval` pins
-the evals server's samples instead
-([§2.9](#the-samples-a-device-runs-the-corpus)).
+Each entry pins one subset of a git upstream as a `vl-spec-decode-corpus/1`
+corpus. The pin, the tar a client receives, why a corpus mismatch is recorded
+rather than refused, and the network a download costs are
+[dataset-delivery.md](dataset-delivery.md#a-git-pin).
 
-```toml
-benchmark_type         = "vl_spec_decode"
-parameter_draft_length = 8
-parameter_max_tokens   = 2048
+#### 2.8.2. Parameters
 
-[dataset]
-format  = "vl-spec-decode-corpus/1"
-adapter = "mmspec@1"
-digest  = "1862eedc832710f6c4776472d00d5ee4aa0a16d85d6a9c433398109f90239810"
-bytes   = 15955456
-subset  = "GQA"
+The fields are `VlSpecDecodeBenchmark`
+(`crates/pipette-plan-types/src/benchmark/mod.rs`); a device reads them as
+[httpapi.md §2.6.2](httpapi.md#262-response-200-ok) lists. The drafter's
+identity (layers, checkpoint) is not a parameter: it is model identity, in
+`model_descriptor`. The draft length, the batch size and the temperature are,
+because each changes the measurement on a fixed model, and the two rows of a
+pair must share the benchmark id. The id's `_k<n>` and `_bs<n>` are the
+author's promise: nothing checks them against the parameters.
 
-[dataset.upstream]
-source   = "git"
-url      = "github.com/killthefullmoon/MMSpec"
-revision = "290486861eabd746075ca776adb66175636c1fc0"
-subpath  = "dataset/MMSpec/test"
-identity = "2923603292c7dd463ad01a119f57965817778fc3"
-digest   = "2bd3c7b41707c10d91726e90545b9ec5d741ac947637c90e2f9d5fe6321fa8f7"
-license  = "Apache-2.0"
-```
-
-| Field | Type | Description |
-|---|---|---|
-| `format` | string (enum) | `vl-spec-decode-corpus/1`: user turns of text and images, no ground truth. A benchmark needing another shape gets its own format |
-| `adapter` | string (enum) | The server-side reader of the upstream's layout, versioned: `mmspec@1` |
-| `digest` | string | sha256 of the packed tar: what the cache holds and a client verifies |
-| `bytes` | u64 | Size of the packed tar, verified by the build |
-| `subset` | string | Optional. The one upstream subset this corpus keeps, as the adapter names it (`GQA`, `CharXiv`, …); absent keeps the whole upstream. Each subset is its own benchmark, so one job is one dataset and its rows carry the name in `parameter_dataset_subset` |
-| `upstream.source` | string (enum) | `git` |
-| `upstream.url` | string | Scheme-less `host/path` on `github.com` (no other host, port or userinfo); an `https://` prefix is accepted and normalized away. The server fetches it over HTTPS and follows no redirect |
-| `upstream.revision` | string | Full 40-character commit sha. A tag or branch moves, so it is rejected |
-| `upstream.subpath` | string | Optional directory the corpus lives in; absent = repository root |
-| `upstream.identity` | string | Git tree id of `revision:subpath`, compared by the minute probe without fetching a blob |
-| `upstream.digest` | string | Tree digest over the fetched files, recomputed by the build |
-| `upstream.license` | string | Optional. Recorded, not interpreted |
-
-All four hashes and `bytes` are produced by
-`pipette-mgmt dataset-cache pins <benchmark_id>`, which runs the build path
-without a store and also lists the subsets the packed corpus holds; run it on
-an entry with no `subset` to learn the upstream's subsets, then author one
-entry per subset. An entry that carries a retired field (`source`, `index`,
-`delivery`, `approx_bytes`, `subsets`) fails to load. A `url` key directly
-under `[dataset]` (not `upstream.url`) is dropped at load and on write:
-`GET /benchmarks/{benchmark_id}` stamps the corpus URL itself
-([httpapi.md §2.6](httpapi.md#26-get-benchmarksbenchmark_id)).
-
-**Why one benchmark per dataset.** The reference results are per dataset, and a
-job is the unit of scheduling, retry and failure: six benchmarks let six
-datasets land on different devices or days and let one broken dataset fail
-alone. The whole-upstream number is
-not recoverable from six per-dataset ratios, so an unfiltered entry can exist
-alongside them when the pooled figure is wanted.
-
-**The tree digest.** For every file under the checked-out subpath, take its
-subpath-relative path and the `sha256` of its contents; sort by path in byte
-order; hash the concatenation of `"{path}\0{hex_sha256}\n"`.
-
-**The corpus a client receives** is an uncompressed tar with sorted entries and
-fixed metadata, so one pin always yields the same bytes:
-
-| Entry | Content |
-|---|---|
-| `manifest.json` | `format`, `adapter`, the `upstream` table, sample and turn counts overall and per subset |
-| `samples.jsonl` | One sample per line, in traversal order: `{"id", "subset", "system", "turns": [[part, …], …]}`. Only user turns; a part is `{"type": "text", "text"}` or `{"type": "image", "path", "mime", "bytes"}` |
-| `media/<sha256>.<ext>` | Images named by content hash, so a repeated image is stored once |
-
-A client must not sort or shuffle `samples.jsonl`, and must dispatch it in
-order with no more than `parameter_batch_size` samples in flight: a throughput
-number over a different ordering or concurrency is a different measurement.
-
-The client submits the tar's sha256 as `observation_dataset_digest`, and the
-server **records the verdict without rejecting**: a mismatch stamps
-`observation_dataset_digest_matched = false` and warns.
-
-**Eligibility.** An 80 MB download **must be fleet-gated** by a client-reported
-capability flag the plan `requires`, not derived from the device profile:
-willingness to spend someone's network is not a hardware fact. A refused
-download is an ordinary client-reported job failure, so an upstream outage reads
-as an outage rather than as a zero.
-
-### 2.8.2. Parameters
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `benchmark_type` | string | `vl_spec_decode` |
-| `parameter_draft_length` | integer | Tokens the drafter proposes per verification step (`k`). Unused with speculation off, and stamped on both rows all the same: they share the benchmark id |
-| `parameter_max_tokens` | integer | Generation cap per turn |
-| `parameter_batch_size` | integer | Optional, default `1`. Samples kept in flight at once, each on its own slot of the one server. `1` is the reference procedure; more is the same corpus under load, where a drafter's speedup shrinks as verification competes for the host. Must be `≥ 1` |
-| `parameter_temperature` | number | Optional, default `0.0`. Sampling temperature for every turn; `0.0` is greedy decoding, the reference procedure. Must be within `[0.0, 2.0]` |
-| `dataset` | table | [§2.8.1](#281-the-dataset-object) |
-
-The drafter's **identity** (how many layers, which checkpoint) is not a
-parameter. That is model identity, and it belongs in `model_descriptor`, which
-the server stores losslessly and never interprets. The draft *length* is a
-parameter, because changing it changes the measurement on a fixed model. So is
-the batch size, and for the same reason: a pair (§2.8) must share the benchmark
-id, so two rows that pair ran at the same concurrency without the analyst
-comparing a knob. The id's `_bs<n>` is the author's promise, like `_k<n>`:
-nothing checks it against the parameter.
-
-The temperature is a parameter for the same reason again, and unlike the other
-two it changes what a drafter is measured against: under sampling the target
-accepts a draft token with the probability ratio of the two distributions
-rather than on an argmax match, so the acceptance rate, and with it the
-speedup, is a different number at `0.8` than at `0.0`. The default is greedy
-because that is the reference procedure and what every entry ran before the
-field existed; an entry that omits it is served, and stamped, as `0.0`, not as
-an absence a client fills in. A sampled pair also gives up the output-identity
-gate of [methodology/vl-spec-decode.md §2](methodology/vl-spec-decode.md#2-analysis-outside-the-server): two
-draws differ by construction.
+The temperature also changes what a drafter is measured against: under sampling
+the target accepts a draft token with the probability ratio of the two
+distributions rather than on an argmax match, so the acceptance rate and the
+speedup differ at `0.8` from `0.0`. An entry that omits it is served and
+stamped as `0.0`, greedy, the reference procedure. A sampled pair gives up the
+output-identity check of the methodology: two draws differ by construction.
 
 Benchmark id grammar:
 `vl_spec_decode_<upstream>_<split>_<subset>_k<draft_length>_bs<batch_size>_t<temperature>`,
 e.g. `vl_spec_decode_mmspec_test_gqa_k8_bs8_t0.8`; an unfiltered entry omits
 `<subset>`, a batch size of 1 omits `_bs1`, and a greedy entry omits `_t0`.
 
-### 2.8.3. Execution
+#### 2.8.3. Execution
 
-1. Download the corpus ([§2.8.1](#281-the-dataset-object)), verify its sha256
-   against `dataset.digest`, and unpack it. Delete it when the job ends.
-2. Resolve the run's mode from the `speculative_enabled` runtime flag (the
-   table below).
-3. Start a server with the target model and its projector (mmproj). With
-   speculation on, add the drafter: a separate `draft` file, or none when it is
-   merged into the weights, at `parameter_draft_length`. With it off, launch no
-   speculation flag at all. Warm up on the corpus's first turn and discard.
-4. Traverse `samples.jsonl` in order, one turn at a time, at
-   `temperature = parameter_temperature` (greedy, `0.0`, unless the entry says
-   otherwise), `max_tokens = parameter_max_tokens`. **Gate on
-   readiness before each sample**, never between the turns of one sample: a
-   multi-turn sample is one conversation whose later prompts carry the earlier
-   replies. Record per-turn timings on both clocks, generated tokens, the
-   speculation counters when on, and a hash of each reply.
-
-   With `parameter_batch_size > 1`, keep that many samples in flight: a slot
-   takes the next sample in file order the moment its current one ends, and
-   runs that sample's turns sequentially. Size the server for it (llama-server
-   `--parallel`, SGLang `--max-running-requests`, with the context per slot).
-   Gate on readiness **once, before the traversal**: the host is never idle
-   between samples, so a per-sample gate would only stall the other slots.
-   Warm up with one turn per slot, not one turn.
-
-**Mode.** Unset follows the model; set, it is the run's condition, and the
-model only bounds it:
+**Mode.** The `speculative_enabled` runtime flag, unset, follows the model;
+set, it is the run's condition, and the model only bounds it
+(`resolve_speculation` in `crates/pipette-plan-types/src/cell/runtime_flags.rs`):
 
 | Model | unset | `false` | `true` |
 |---|---|---|---|
-| `gguf_vision` / `mlx` (no drafter) | off | off | refused when the plan is parsed |
+| `gguf_vision`, `mlx`, `torch` (no drafter) | off | off | refused when the plan is parsed |
 | `gguf_vision_speculative` | on | off: the same weights, no speculation flags; a merged drafter stays in the file, unused | on |
-| `mlx_speculative` | on | off: the target alone, the drafter bundle never loaded | on |
+| `mlx_speculative`, `torch_speculative` | on | off: the target alone, the drafter never loaded | on |
 
 A spec-off run on a merged drafter keeps the drafter weights resident, so its
-numbers are not those of a plain `gguf_vision` row.
+numbers are not those of a plain `gguf_vision` row. DSpark ships target and
+drafter as one gguf, so `gguf_vision_speculative` takes `draft` optionally
+rather than adding a model type.
 
-**Run hygiene.** The client should refuse to start on battery. The server
-**records and does not reject**: a run that happened on battery is degraded
-data, not invalid data, and `device_power_state`, `device_battery_level` and
-`device_power_save_mode` already say so on the row.
+The mode is a runtime flag, not a parameter, so the two rows of a pair share
+the benchmark id and with it the corpus and draft length. It is not inferred
+from the counters either: the drafter counters are checked against it
+([§2.8.4](#284-submission-fields)). Every client records the mode it
+**resolved**, and the server lifts it out of the opaque `runtime_flags` into
+the typed column `runtime_speculative_enabled`, since a pairing splits on it; a
+failure row carries it when the client resolved it before failing.
 
-Per-cell knobs (`benchmark_flags`): `http_timeout_seconds` bounds one turn's
-request, `attempt_timeout_seconds` each sample with all its turns, the warm-up
-being one more (gate waits excluded: each has its own
-`readiness.max_wait_secs`), and `readiness` gates before every sample.
+**Launch settings.** The flags that set speculation, the drafter and the slot
+count are derived from the cell and the parameters, so `raw` may not carry
+them; with speculation off it may carry no speculation flag at all, since that
+would make the baseline speculative. A fork's kernel switches go in `envs`,
+whose values are redacted to bare keys on the row as on every cell; the
+authored values survive in `requested_runtime_flags`, so pair on that column
+when a switch is part of the launch. The example plans show working cells:
+[llama.cpp](../examples/plans/llamacpp-macos-vl-spec-decode.toml),
+[MLX](../examples/plans/mlx-macos-vl-spec-decode.toml) and
+[SGLang](../examples/plans/sglang-linux-vl-spec-decode.toml).
 
-Runtime knobs (`runtime_flags`) are llama-server's, plus `envs` for a fork's
-kernel switches and `speculative_enabled`, both on this benchmark alone among
-the llama.cpp cells. With speculation on, the draft length
-(`--spec-draft-n-max`, `--draft-max`, …) and a separate drafter (`-md`) are
-derived, so reserved in `raw`, as is the slot count (`--parallel`, `-np`) at
-any batch size; with it off, `raw` may carry no speculation flag
-(`--spec-*`, `--*draft*`, `-md`), since that would make the baseline row
-speculative. Every client records the value it **resolved**, never leaves it
-unset, and the server reads the row's mode from there.
+`attempt_timeout_seconds` bounds each sample with all its turns, and the
+warm-up is one more attempt. A run on battery is recorded, not refused: the
+row's `device_power_state` says so.
 
-`envs` values are redacted to bare keys on submission, as on every cell, so the
-row's `runtime_flags` says `GGML_DSPARK_DELTA` was set and not to what. The
-authored value survives in `requested_runtime_flags`, which the server stamps
-from the job it issued; pair on that column when a kernel switch is part of the
-launch settings.
+#### 2.8.4. Submission fields
 
-The DSpark release config, for example:
+The fields are the `vl_spec_decode_*` ones of `upload.rs`
+(`crates/pipette-plan-types/src/submission/upload.rs`), checked in
+`validate_vl_spec_decode` (`crates/pipette-pipeline/src/submission.rs`).
 
-```toml
-runtime_type        = "llamacpp_cli_stock_tools"
-model_type          = "gguf_vision_speculative"
-benchmark_type      = "vl_spec_decode"
-speculative_enabled = true
-flash_attention     = "on"
-number_gpu_layers   = 99
-ctx_size            = 8192
-mmap                = true
-envs                = ["DSPARK_FUSED=1", "GGML_DSPARK_DELTA=16"]
-raw                 = ["--spec-type", "draft-dflash", "--spec-draft-n-min", "0"]
-```
+**Counters, not rates.** The accept-length convention differs between runtimes
+and papers, so the wire carries what was counted and the server derives its
+columns. Only counters no other counter implies are on the wire: a field that
+is arithmetic on its neighbours is two chances to disagree about one fact.
 
-### 2.8.4. Submission fields
+**Two clocks.** `prompt_ms` and `predicted_ms` are the runtime's own
+accounting; throughput uses `predicted_ms`, because tok/s is a property of the
+host. `ttft_ms`, `decode_ms` and `e2e_ms` are the client's clock around the
+request, with the queueing, upload and transport a user waits through.
+`e2e_ms` is measured, not summed, so one below `ttft_ms + decode_ms` (less 0.1%
+for `f32` rounding over many turns) is refused.
 
-Counters, not rates. The accept-length convention differs between runtimes and
-papers, so the wire carries what was counted and the server derives its columns
-from that; another convention the totals support stays recomputable from the
-stored counters. Timings are sums over the whole traversal, in milliseconds.
+**The drafter fields** (`drafted_tokens`, `accepted_tokens`,
+`turn_accept_length_sum`) are present exactly when `speculative_enabled` is
+`true`. Absent, not zero, with speculation off: zeros would put a `0 / 0` in
+the acceptance rate. A spec-off row carrying them is a baseline that
+speculated; a spec-on row without them has no acceptance to report. Both are
+refused.
 
-Every row reports **two clocks**. `prompt_ms` / `predicted_ms` are the runtime's
-own accounting (`timings`): the throughput is computed from `predicted_ms`,
-because tok/s is a property of the host, and together they give the reference
-harness's TTFT and end-to-end, comparable within one engine only. `ttft_ms` /
-`decode_ms` / `e2e_ms` are the client's clock around the request, which
-includes the queueing, image upload and transport a user waits through and the
-runtime never sees. `e2e_ms` is **measured, not `ttft + decode`**: a submission
-where it falls below the sum of its own two phases is rejected, since a wall
-clock cannot run shorter than what it contains.
+**Refused, never clamped.** Every field the server divides by must be above
+zero; `accepted_tokens` must not exceed `drafted_tokens` and must stay below
+`generated_tokens` over the traversal; `turn_accept_length_sum` must lie in
+`[0, turns × (parameter_draft_length + 1)]`, since a turn's accept length is 0
+for a one-token reply and at most `k + 1`. A clamp would turn a misreporting
+runtime into a plausible number no run produced; a refusal names the field and
+the bound, and lets every derived metric be one unguarded division.
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `vl_spec_decode_turns` | i32 | Turns the traversal covered. Must be `> 0` |
-| `vl_spec_decode_prompt_ms` | f32 | Σ prefill time, runtime clock. Must be finite and `≥ 0` |
-| `vl_spec_decode_predicted_ms` | f32 | Σ generation time, runtime clock. Must be `> 0` |
-| `vl_spec_decode_ttft_ms` | f32 | Σ client-observed time to first token. Must be finite and `≥ 0` |
-| `vl_spec_decode_decode_ms` | f32 | Σ client-observed time from first token to last. Must be finite and `≥ 0` |
-| `vl_spec_decode_e2e_ms` | f32 | Σ client-observed whole-request time. Must be `> 0` and not below `ttft_ms + decode_ms` |
-| `vl_spec_decode_generated_tokens` | i64 | Σ tokens emitted. Must be `> 0` |
-| `vl_spec_decode_drafted_tokens` | i64 | **Speculation on only.** Tokens the drafter proposed. Must be `> 0` |
-| `vl_spec_decode_accepted_tokens` | i64 | **Speculation on only.** Drafted tokens the target matched, including drafts discarded when the stop token cut the reply. Must not exceed `drafted_tokens`, and must be **strictly below** `generated_tokens` over the traversal |
-| `vl_spec_decode_turn_accept_length_sum` | f32 | **Speculation on only.** Σ over turns of `(generated − 1) / decode_forwards`, on the runtime's own decode forward count. Must lie in `[0, turns × (parameter_draft_length + 1)]` |
-| `runtime_flags` | string | Must be a JSON object carrying `speculative_enabled` as a boolean: the mode the client resolved and ran |
-| `observation_dataset_digest` | string | Optional. 64 hex chars: the sha256 of the corpus tar the client verified |
-| `observation_output_digest` | string | Optional. 64 hex chars: sha256 over the traversal's replies in order, each turn as `sha256(text)`, a tab, its token count, a newline. Equal on two rows over the same corpus means greedy-identical output |
+The decode forward count is the runtime's own and stays in the client's
+record; `generated − accepted` is not that count, since `accepted` includes
+drafts the stop token discarded. `observation_output_digest` is a digest, not a
+count of matching turns, because greedy identity needs both rows' outputs and no
+client holds both. `model_descriptor` is what names the drafter.
 
-The three drafter fields are **all present or all absent, and present exactly
-when `runtime_flags.speculative_enabled` is `true`**. Absent, not zero, with
-speculation off: a row with no drafter has no draft to count, and zeros would
-put a `0 / 0` in the acceptance rate. A spec-off row carrying them is a baseline
-that speculated; a spec-on row without them has no acceptance to report. Both
-are rejected.
+#### 2.8.5. Derived metrics
 
-Each turn's accept length is `(generated − 1) / decode_forwards`, the prefill's
-token and forward out of both terms. It lies between 0 (a one-token reply ran
-no decode forward) and `k + 1` (each forward commits at most `k` drafts plus
-the target's own token): the bounds on `turn_accept_length_sum`. The upper
-bound is a whole number, so it is checked exactly.
-
-One job is one dataset, so there is no per-subset breakdown on the wire: the
-client reports the counters of the corpus it was served, and the server knows
-which dataset that was from the catalog.
-
-The decode forward count is not on the wire. It is the runtime's own figure
-(llama.cpp `draft_n / k`, `mlx_vlm.server` `draft_rounds`, SGLang
-`spec_verify_ct`); the client keeps it per turn in its local record as
-`counted_forwards`. `generated_tokens − accepted_tokens` is **not** that
-count: `accepted_tokens` includes drafts discarded at the stop token, and on
-one turn `accepted` can exceed `generated`. The traversal-wide
-`accepted < generated` rule only keeps the legacy `accept_length` division
-defined.
-
-Every field marked `> 0` is a denominator the server divides by. Zero is not
-"no result" there: it would reach the warehouse as `inf` under a metric name a
-dashboard plots, so it is rejected at the gateway instead, never clamped into
-range.
-
-A `vl_spec_decode` submission should carry `model_descriptor`, which is what
-names the drafter. `model_name` / `model_quant` stay lossy convenience fields.
-
-### 2.8.5. Derived metrics
-
-Per row, one division each. `T` is `vl_spec_decode_turns`, and every other
-name below drops the `vl_spec_decode_` prefix.
+Per row, one division each (`vl_spec_decode_metrics` in
+`crates/pipette-pipeline/src/score.rs`). `T` is `vl_spec_decode_turns`, and
+every other name drops the `vl_spec_decode_` prefix.
 
 | Metric | Row | Formula | Unit |
 |--------|-----|---------|------|
@@ -1408,52 +1118,24 @@ name below drops the `vl_spec_decode_` prefix.
 
 A spec-off row is 6 rows in the warehouse, a spec-on row 9, and a failure the
 same 6 or 9 when the client resolved its mode before failing, 6 when it never
-did:
-a failure may not know whether its drafter would have run.
+did.
 
-`accept_length_per_request` is the column to read for a speculative row: the
-mean over turns of `(generated − 1) / decode_forwards`. It needs its own sum on
-the wire because a mean of ratios is not a ratio of sums. It does not move with
-the host, so it is the cross-device sanity check. SGLang's native
-`spec_accept_length` keeps the prefill's token in and reads one token per turn
-higher.
-
-`accept_length` is the **legacy pooled figure**, `generated / (generated −
-accepted)`, kept under its name so the intended-metric row counts stay stable.
-It keeps the prefill in both terms and reads high by the discarded drafts, so
-it disagrees with `accept_length_per_request` by construction. The exact
-pooled figure needs two optional wire fields, `decode_tokens` and
-`decode_forwards`, as a follow-up.
-
-`decode_throughput` is **pooled**: all generated tokens over all generation time
-(`timings.predicted_ms`), never a mean of per-turn rates. Prompt processing is
-excluded and reported separately as TTFT.
-
-The **latency** metrics are mean time per request, where a request is one
-turn, on the two clocks [§2.8.4](#284-submission-fields) describes.
-
-No `value_stddev`: the traversal is the repetition. Each metric is one number
-over the subset's turns, not the mean of five runs.
-
-**Per dataset.** Every row of a submission carries the catalog's
-`dataset.subset` in `parameter_dataset_subset` (NULL for an unfiltered entry),
-next to the `benchmark_id` that also names it. A per-dataset chart is a
-`GROUP BY parameter_dataset_subset` across the six benchmarks of one upstream.
-
-### 2.8.6. Observations
-
-| Column | Source |
-|---|---|
-| `runtime_speculative_enabled` | `runtime_flags.speculative_enabled` |
-| `observation_vl_spec_decode_turns` | `vl_spec_decode_turns` |
-| `observation_output_digest` | client |
-| `observation_dataset_digest` | client |
-| `observation_dataset_digest_matched` | server-computed |
-
-`runtime_speculative_enabled` is the one runtime flag the server lifts out of
-the opaque `runtime_flags` string into a typed column, because it is what a
-pairing splits on. It is stamped on failure rows too when the client resolved it
-before failing.
+- `accept_length_per_request` is the column to read for a speculative row: a
+  mean of ratios is not a ratio of sums, so it needs its own sum on the wire.
+  It does not move with the host, so it is the cross-device sanity check.
+  SGLang's native `spec_accept_length` keeps the prefill's token in and reads
+  one higher.
+- `accept_length` keeps the prefill in both terms and reads high by the
+  discarded drafts, so it disagrees with `accept_length_per_request` by
+  construction; it stays under its name so the intended-metric row counts stay
+  stable.
+- `decode_throughput` is pooled, all generated tokens over all generation time,
+  never a mean of per-turn rates. The latency metrics are mean time per turn.
+- No `value_stddev`: the traversal is the repetition.
+- Every row carries the catalog's `dataset.subset` in
+  `parameter_dataset_subset`, so a per-subset chart is a
+  `GROUP BY parameter_dataset_subset`. The observation columns are
+  [warehouse.md](warehouse.md#columns).
 
 ### 2.9. VLM Eval (Accuracy)
 
@@ -1645,7 +1327,7 @@ URI, so an image several questions share is repeated once per question; POPE's
 5,127 questions over 500 images come to 1.1 GB of JSON. A catalog entry
 therefore pins its samples as a **`vlm-eval-corpus/1`** corpus, which the
 device downloads from `GET /datasets/{benchmark_id}` like a `vl_spec_decode`
-corpus ([§2.8.1](#281-the-dataset-object)): the same samples, each image stored
+corpus ([dataset-delivery.md](dataset-delivery.md#the-corpus-tar)): the same samples, each image stored
 once under `media/`, packed by the scores service and served by mgmt only while
 a fresh probe finds the evals server still serving them.
 
@@ -1747,7 +1429,8 @@ carrying both is refused.
      (`VlmEvalBenchmark::sample_seed`). With `parameter_seed_rule =
      "per_sample_sha256"`, send the first four bytes, read big-endian, of the
      SHA-256 of the UTF-8 bytes of `<parameter_seed>|<sample id>`, the seed
-     in decimal: seed `0` and sample `élément-3#1` give `1252465368`. Without
+     in decimal: seed `0` and sample `élément-3#1` give `1252465368`, seed
+     `7` and sample `图像-2` give `225674150`. Without
      a rule, derive it as Eval does. One seed shared by every sample is not
      neutral: vLLM turns a request's seed into a noise vector over the
      vocabulary, so a shared seed favours the same token ids across the whole
@@ -1837,7 +1520,7 @@ parts, whose base64 images are too large to store; a message whose content was
 only an image keeps an empty parts array. The stored prompt is the one the
 scorer echoes, the dataset's own, even where the entry names a prompt profile.
 See
-[storage.md § Eval sample results](storage.md#6-eval-sample-results-contract).
+[warehouse.md § Eval sample results](warehouse.md#2-eval-sample-results-contract).
 
 ### 2.10. ASR Throughput
 
@@ -2189,59 +1872,17 @@ carries a `[recipe]` with thinking off ([below](#whose-settings-an-asr_eval-entr
 | `parameter_sample_count` | integer | Rows in the evals server's dataset, the samples the Open ASR Leaderboard's row filter later excludes included: the corpus's sample count. Not the count of scored samples, which leaves those out (AMI and GigaSpeech hold such rows) |
 | `parameter_prompt_profile` | string | Required. The model family whose request each clip becomes, and whose answer cleanup the scorer applies. Known: `gemma4`, `qwen25_omni`, `voxtral`, `minicpm_o`, `lfm25_audio`, `lfm3`; another is kept as written, and the evals server refuses one it does not build. Every profile runs every task: a cell in a language its card does not declare is marked, not refused ([below](#the-languages-a-card-declares-marked-cells)) |
 | `parameter_max_tokens` | integer | Maximum tokens for generation |
-| `parameter_temperature`, `parameter_top_p`, `parameter_top_k`, `parameter_min_p`, `parameter_repeat_penalty`, `parameter_seed`, `parameter_seed_rule` | | Optional, bounded as [VLM Eval's](#29-vlm-eval-accuracy). Unset is the profile card's value, else off (below): Gemma 4's card samples at temperature `1.0`, top_p `0.95`, top_k `64` |
+| `parameter_temperature`, `parameter_top_p`, `parameter_top_k`, `parameter_min_p`, `parameter_repeat_penalty`, `parameter_seed`, `parameter_seed_rule` | | Optional, bounded as [VLM Eval's](#29-vlm-eval-accuracy). Unset is the profile card's value, else off (`AsrEvalBenchmark::effective_decoding`): Gemma 4's card samples at temperature `1.0`, top_p `0.95`, top_k `64` |
 | `parameter_num_beams` | integer | Optional. Beam search width, within `[2, 8]` (`1` is refused: an entry without the field decodes without beams). `minicpm_o` only. The card's recipe is `3`; another width is the entry's own deviation from it |
 | `parameter_beam_repetition_penalty` | number | Optional. The beam search's repetition penalty as Transformers applies it after `log_softmax`; `1.0` disables it. Within `(0.0, 2.0]`. Unset is the card's `1.2` |
 | `parameter_beam_length_penalty` | number | Optional. A finished beam's summed log-probability is divided by its length to this power; `1.0` is the mean. Within `[-2.0, 2.0]`. Unset is the card's `1.0` |
 
-**What each profile may pin, and what an unpinned knob runs at.** One table,
-in pipette-plan-types (`AsrEvalBenchmark::check_decoding` and
-`AsrEvalBenchmark::effective_decoding`), so mgmt refuses at catalog load
-exactly what a client refuses before it downloads the corpus, and the warehouse
-records what ran. Refused when the entry loads:
-
-- `parameter_num_beams = 1`;
-- a beam penalty without `parameter_num_beams`;
-- any pinned `parameter_temperature` (`0.0` included), `parameter_top_p`,
-  `parameter_top_k`, `parameter_min_p`, `parameter_repeat_penalty` or
-  `parameter_seed` beside `parameter_num_beams`: a beam search samples
-  nothing;
-- `parameter_num_beams` on any profile but `minicpm_o`, the only one whose
-  end-of-beam tokens are known;
-- `parameter_top_k`, `parameter_min_p` or `parameter_repeat_penalty` on
-  `voxtral`, whose card's sampler chain is temperature then top_p and would
-  ignore them.
-
-A profile mgmt does not know loads (catalog skew must not stop mgmt booting)
-but may not take beams, and no client resolves its decoding, so it runs
-nowhere until pipette-plan-types learns its card.
-
-An unpinned knob takes the card's value, else off:
-
-| Profile | `temperature` | `top_p` | `top_k` | `repeat_penalty` | Sampler chain |
-|---|---|---|---|---|---|
-| `gemma4` | `1.0` | `0.95` | `64` | `1.0` | the runtime's |
-| `qwen25_omni`, `lfm25_audio`, `lfm3` | `0.0` | `1.0` | `1`, or `0` (off) at a pinned temperature above `0` | `1.0` | the runtime's |
-| `minicpm_o` | `0.0` | `1.0` | `1`, or `0` (off) at a pinned temperature above `0` | `1.02` over the whole sequence | the runtime's |
-| `voxtral` | `0.0` | `1.0` | refused | refused | temperature, then top_p |
-
-Gemma 4's card samples; the others transcribe greedily, the four greedy
-through `top_k 1` keeping that cut only while the temperature is `0`: an entry
-that pins a temperature above it asks them to sample, so their unpinned
-`top_k` is then off, and a pinned `top_k` still wins. `min_p` is `0.0` (off)
-unless pinned, and an unpinned seed is unseeded; a pinned one seeds each
-sample by the entry's `parameter_seed_rule`, as VLM Eval's does
-(`AsrEvalBenchmark::sample_seed`). A beam search samples
-nothing, so its temperature is greedy. A beam search's unpinned penalties are
-the card's: repetition `1.2` and length `1.0`, at any width. A pinned repeat
-penalty on `minicpm_o` looks back over the whole sequence too. Changing a card
-value changes what an existing entry runs: mint new entries instead.
-
-`minicpm_o`'s card is OpenBMB's beam recipe: three beams at repetition penalty
-`1.2` and length penalty `1.0`. An entry without beams runs the greedy branch of
-the same `chat()` (repeat penalty `1.02`, the table above), and an entry with
-another width keeps the card's penalties; both are deviations from the card's
-recipe, which only the 3-beam entry follows.
+**What each profile may pin, and what an unpinned setting runs at**, are
+`AsrEvalBenchmark::check_decoding` and `AsrEvalBenchmark::effective_decoding`
+in `crates/pipette-plan-types/src/benchmark/asr_decoding.rs`: one table, so mgmt
+refuses at catalog load exactly what a client refuses, and the warehouse
+records what ran. Changing a card value changes what an existing entry runs:
+mint new entries instead.
 
 **Reasoning is always off.** asr_eval takes no thinking knob: there is no
 `reasoning` runtime flag on its cell and `--reasoning*` is reserved. Every
@@ -2250,35 +1891,13 @@ recipe says `enable_thinking = false`, a cell states it in its model flags
 reported as the `model_flags` column `enable_thinking=false`), and `/score` is
 sent the recipe's `false`.
 
-Each profile's card is its family's public recipe: Google's gemma-4-E2B-it
-model card (`3e22461f`, "Best Practices"); Qwen's ASR cookbook
-(QwenLM/Qwen2.5-Omni `d8a31ca5`, `cookbooks/universal_audio_understanding.ipynb`);
-Mistral's transcription usage (the Voxtral-Mini-3B-2507 card `3060fe34`,
-mistral-common `b5416172`); OpenBMB's `modeling_minicpmo.py`
-(openbmb/MiniCPM-o-4_5 `d59117d1`, `prepare_generation_config`) and
-OpenBMB/OmniEvalKit `1adac057` (`o_e_Kit/configs/generation_configs.json`);
-and the LiquidAI/LFM2.5-Audio-1.5B card (`c362a062`) with the
-Liquid4All/liquid-audio README it points to (`19e65845`, "ASR"). LFM3 is not
-a published model and has no public card: its entries are placeholders, to be
-replaced with the published model's repo, recipe and sources before release,
-and its recipe renders the model's native ASR chat format. Voxtral's
-temperature-then-top_p chain is pipette's own, in the order vLLM (the server
-Mistral's card recommends) applies them.
+Each profile's card, with its sources and commits, is `KnownAsrPromptProfile`
+in `crates/pipette-plan-types/src/benchmark/asr_prompt_profile.rs`.
 
-The catalog's entries pin each family's published recipe. Each pinned value
-is one an unpinned knob runs at too, so pinning it only makes the entry read
-as its recipe. Two things are the entries' own: Gemma's `seed 0`, and `minicpm_o`'s
-`parameter_num_beams = 3`, which an entry must pin to search beams at all (an
-entry without it decodes greedily, above):
-
-| Profile | Decoding | `max_tokens` |
-|---|---|---|
-| `gemma4` | `temperature 1.0`, `top_p 0.95`, `top_k 64`, `seed 0` (the upstream recipe is unseeded) | 512 |
-| `qwen25_omni` | greedy | 256 |
-| `voxtral` | `temperature 0.0` | 500 |
-| `minicpm_o` | 3 beams, repetition penalty `1.2`, length penalty `1.0` | 128 |
-| `lfm25_audio` | greedy | 256 (pipette's own cap; the README's 512 only lengthens rare repetition loops) |
-| `lfm3` | greedy | 256 (pipette's own cap) |
+The catalog's entries pin each family's published recipe, with two choices of
+their own: Gemma's `seed 0` (the upstream recipe is unseeded), and
+`minicpm_o`'s `parameter_num_beams = 3`, which an entry must pin to search
+beams at all.
 
 The catalog is the full set: every task under every profile. Every profile
 runs all 16 tasks, so there are 96 entries. Each id is `asr_eval_<task without "asr_">_<profile>`, and
@@ -2509,20 +2128,8 @@ and `hypothesis`, keyed by `unit`; another chunk of the same call carries only
 Leaderboard's row filter leaves out. `is_correct` is "its unit scored with no
 error"; it is no ASR metric, and nothing is computed from it.
 
-**Suite headlines** are not stored: a suite's is the equal-weight mean of its
-datasets' rates (the nine Open ASR Leaderboard (English) sets, as the
-leaderboard averages its public columns; the seven FLEURS locales), and none
-at all unless every dataset
-of the suite is there once, complete. `AsrSuite::headline` in
-pipette-plan-types computes it, as pipette-scores' `suite.py` does: the mean
-as a ratio, as a percent (`result`), and `leaderboard_result`, the figure the
-leaderboard's console prints (each set's percent rounded to two decimals,
-averaged, the mean shown to two decimals; its public CSV `avg` is the same
-mean unrounded). `leaderboard_result` is within 0.01 of `result`: up to 0.005
-from each rounding. Nothing in mgmt computes a headline yet: its consumer is
-the follow-up run report, which will compute it on read from the warehouse
-rows, and it lives in the shared pipette-plan-types so that a client
-summarising its own run reads the same definition.
+**Suite headlines** are not stored; `AsrSuite::headline` in
+`crates/pipette-plan-types/src/benchmark/asr_suite.rs` defines them.
 
 ---
 
@@ -2701,15 +2308,38 @@ benchmark_type = "session"
 
 #### Rules
 
+- The server adds one entry of this type to the public catalog: `session`.
+  The entry replaces a stored entry with the id `session`.
+- The server returns session entries only to approved devices that hold
+  `host_sessions` ([httpapi.md §2.5](httpapi.md#25-get-benchmarks)).
+  Every other reader gets `404` for its ID.
 - A plan document cannot name a session. The planner refuses the document.
+  [`POST /api/v1/sessions`](api/sessions/open_session.md) files a session.
 - Only the public catalog holds a session entry. An organization cannot keep a
   private one.
+- A session leases its device through the job queue, as a benchmark job does.
+  The device holds one lease at a time, so no benchmark runs on the device
+  during the session.
+- The queue gives an eligible session priority over every queued benchmark.
+  The device finishes its current benchmark before the session starts.
+- The job `spec` sets the hard limit in `max_duration`. The server refuses
+  session heartbeats after the hard limit. The session retires at its first
+  lost lease ([queue.md](queue.md#heartbeat-recycle-and-reclaim)).
+- Releasing a delivered session ends it. The server records any worker-reported
+  session failure as final.
+- The server writes a `session_duration` row to the warehouse only for a session
+  result. The server writes a failure record without a duration after a
+  reported failure, a lost lease, or an expired wait. Cancellation leaves no
+  warehouse record. The
+  [session history](api/sessions.md#the-session-history) records every
+  session, its duration, and the cause of its end.
 
 #### Submission fields
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `session_duration` | integer | The session duration in whole seconds, from 0 to 16,777,216 inclusive |
+| `session_end` | string, optional | How the session ended: `exited` when the session user ended it from inside, or `hard_limit` when the device ended it at the hard limit |
 
 A session submission omits model and runtime fields, including
 `model_descriptor` and `runtime_descriptor`. The server rejects a session
@@ -2728,7 +2358,7 @@ submission that supplies these fields.
 ### 3.1. Parquet storage schema
 
 The warehouse columns, and how to read each one, are in
-[storage.md §5](storage.md#5-warehouse-contract).
+[warehouse.md §1](warehouse.md#1-warehouse-contract).
 
 ### 3.2. Glossary
 
@@ -2747,4 +2377,4 @@ The warehouse columns, and how to read each one, are in
 | **Drafter** | The small model that proposes tokens. Part of the *model's* identity (it lives in `model_descriptor`), not a benchmark parameter. |
 | **Draft length (`k`)** | How many tokens the drafter proposes per verification step. A benchmark parameter: it changes the measurement on a fixed (target, drafter) pair. |
 | **Accept length** | Tokens the decode loop committed per target forward, `(generated − 1) / decode_forwards` on a turn. Roughly hardware-independent, so it is the cross-device sanity check on a drafter. |
-| **Origin-pulled** | A workload its upstream source owns, addressed by a pinned spec the server hands out. mgmt repacks and caches it, and serves it only while the upstream still publishes the pinned content ([§2.8.1](#281-the-dataset-object)). |
+| **Origin-pulled** | A workload its upstream source owns, addressed by a pinned spec the server hands out. mgmt repacks and caches it, and serves it only while the upstream still publishes the pinned content ([dataset-delivery.md](dataset-delivery.md)). |

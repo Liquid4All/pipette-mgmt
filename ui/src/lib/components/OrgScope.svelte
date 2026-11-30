@@ -49,7 +49,7 @@
   });
 </script>
 
-<PageHead trail={orgTrail(found.data ?? reference)} {title} {inline}
+<PageHead trail={orgTrail(found.data ?? reference, session.readsRoster)} {title} {inline}
           action={found.data && action ? (typeof action === "function" ? action(found.data) : action) : null} />
 <Loaded of={found}>
   {#snippet children(org)}{@render page(org)}{/snippet}

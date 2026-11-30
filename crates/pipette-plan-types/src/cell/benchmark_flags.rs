@@ -4,7 +4,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{BenchmarkType, Model, ModelType, PositiveSeconds, Runtime, RuntimeType, SkinCelsius};
+use crate::{
+    BenchmarkType, Model, ModelType, PositiveCount, PositiveSeconds, Runtime, RuntimeType,
+    SkinCelsius,
+};
 
 /// Host-readiness gate settings for a cell: how long to wait for the device to
 /// reach a nominal thermal/quiet state before a measurement.
@@ -57,11 +60,16 @@ pub enum BenchmarkFlagsError {
 ///
 /// `attempt_timeout_seconds` is the wall-clock limit on each attempt: one
 /// warm-up or one measured rep (on `vl_spec_decode`, one sample), each timed
-/// on its own. The warm-up is an uncounted attempt with the same limit, and
-/// model load and server start count against it. Calibration and
-/// readiness-gate waits do not count; each gate has its own
-/// `readiness.max_wait_secs`. The client stops an attempt that exceeds the limit.
-/// The run fails. Unset, the client's default applies.
+/// on its own. The warm-up is an uncounted attempt with the same limit. A
+/// server's start, its model load included, does not count against it; a rep
+/// of a tool that loads the model itself, such as `llama-bench`, counts the
+/// load. Calibration and readiness-gate waits do not count; each gate has its
+/// own `readiness.max_wait_secs`. The client stops an attempt that exceeds the
+/// limit. The run fails. Unset, the client's default applies.
+///
+/// `repetitions` is how many measured reps the cell takes, on the prefill,
+/// decode, end-to-end, VL and ASR throughput cells. Unset, the client's
+/// default applies.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize, strum::EnumCount)]
 #[cfg_attr(test, derive(strum::IntoStaticStr))]
 // As on `RuntimeFlags`: the variants, their name tags turned into axis keys.
@@ -76,15 +84,18 @@ pub enum BenchmarkFlags {
     // also bounds the `/completion` call.
     PrefillThroughputLlamacppCliStockToolsGgufText {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     DecodeThroughputLlamacppCliStockToolsGgufText {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     EndToEndLatencyLlamacppCliStockToolsGgufText {
         http_timeout_seconds: Option<PositiveSeconds>,
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     // llama.cpp CLI — server cells.
@@ -94,6 +105,7 @@ pub enum BenchmarkFlags {
     VlThroughputLlamacppCliStockToolsGgufVision {
         http_timeout_seconds: Option<PositiveSeconds>,
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     /// Speech recognition through llama-server: the same knobs as
@@ -101,6 +113,7 @@ pub enum BenchmarkFlags {
     AsrThroughputLlamacppCliStockToolsGgufVision {
         http_timeout_seconds: Option<PositiveSeconds>,
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     DecisionLatencyLlamacppCliStockToolsGgufText {
@@ -169,14 +182,17 @@ pub enum BenchmarkFlags {
     // MLX (macOS).
     PrefillThroughputMlxMacosPipetteMlx {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     DecodeThroughputMlxMacosPipetteMlx {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     EndToEndLatencyMlxMacosPipetteMlx {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     EvalMlxMacosPipetteMlx {
@@ -186,6 +202,7 @@ pub enum BenchmarkFlags {
     VlThroughputMlxMacosPipetteMlx {
         http_timeout_seconds: Option<PositiveSeconds>,
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     /// The MLX twins of the llama.cpp CLI corpus cells, with the same knobs.
@@ -204,6 +221,7 @@ pub enum BenchmarkFlags {
     // memory cells take the attempt limit alone, since they do not gate.
     PrefillThroughputLlamacppIosPipetteGgufText {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     /// The iOS twins of the corpus cells: `readiness` only.
@@ -215,48 +233,59 @@ pub enum BenchmarkFlags {
     },
     DecodeThroughputLlamacppIosPipetteGgufText {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     EndToEndLatencyLlamacppIosPipetteGgufText {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     VlThroughputLlamacppIosPipetteGgufVision {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     AsrThroughputLlamacppIosPipetteGgufVision {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     PrefillThroughputMlxIosPipetteMlx {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     DecodeThroughputMlxIosPipetteMlx {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     EndToEndLatencyMlxIosPipetteMlx {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     // Android (in-process, as iOS): the attempt limit and `readiness`.
     // `max_memory_usage` does not gate, and the app offers no `eval`.
     PrefillThroughputLlamacppApkPipetteGgufText {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     DecodeThroughputLlamacppApkPipetteGgufText {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     EndToEndLatencyLlamacppApkPipetteGgufText {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     VlThroughputLlamacppApkPipetteGgufVision {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     // Torch servers, all over HTTP. Throughput cells are one streamed request
@@ -264,61 +293,73 @@ pub enum BenchmarkFlags {
     PrefillThroughputDockerVllmTorch {
         http_timeout_seconds: Option<PositiveSeconds>,
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     DecodeThroughputDockerVllmTorch {
         http_timeout_seconds: Option<PositiveSeconds>,
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     PrefillThroughputUvVllmTorch {
         http_timeout_seconds: Option<PositiveSeconds>,
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     DecodeThroughputUvVllmTorch {
         http_timeout_seconds: Option<PositiveSeconds>,
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     PrefillThroughputDockerSglangTorch {
         http_timeout_seconds: Option<PositiveSeconds>,
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     DecodeThroughputDockerSglangTorch {
         http_timeout_seconds: Option<PositiveSeconds>,
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     PrefillThroughputUvSglangTorch {
         http_timeout_seconds: Option<PositiveSeconds>,
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     DecodeThroughputUvSglangTorch {
         http_timeout_seconds: Option<PositiveSeconds>,
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     EndToEndLatencyDockerVllmTorch {
         http_timeout_seconds: Option<PositiveSeconds>,
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     EndToEndLatencyUvVllmTorch {
         http_timeout_seconds: Option<PositiveSeconds>,
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     EndToEndLatencyDockerSglangTorch {
         http_timeout_seconds: Option<PositiveSeconds>,
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     EndToEndLatencyUvSglangTorch {
         http_timeout_seconds: Option<PositiveSeconds>,
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     EvalDockerVllmTorch {
@@ -365,14 +406,17 @@ pub enum BenchmarkFlags {
     // unimplemented, and the VL cells follow TensorRT Edge-LLM's.
     PrefillThroughputUvOpenvinoOpenvino {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     DecodeThroughputUvOpenvinoOpenvino {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     EndToEndLatencyUvOpenvinoOpenvino {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     // OVMS — timing cells. An HTTP server like the torch ones, so the same
@@ -380,43 +424,52 @@ pub enum BenchmarkFlags {
     PrefillThroughputOvmsOpenvino {
         http_timeout_seconds: Option<PositiveSeconds>,
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     DecodeThroughputOvmsOpenvino {
         http_timeout_seconds: Option<PositiveSeconds>,
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     EndToEndLatencyOvmsOpenvino {
         http_timeout_seconds: Option<PositiveSeconds>,
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     // ONNX Runtime GenAI (uv venv): as OpenVINO; `eval` and the `vl` cells are unimplemented.
     PrefillThroughputUvOnnxGenaiOnnxGenai {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     DecodeThroughputUvOnnxGenaiOnnxGenai {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     EndToEndLatencyUvOnnxGenaiOnnxGenai {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     // ONNX Runtime GenAI (iOS, in-process): as the other iOS cells. No `eval`:
     // `OGATokenizer` applies no chat template, so the app cannot produce it.
     PrefillThroughputOnnxGenaiIosPipetteOnnxGenai {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     DecodeThroughputOnnxGenaiIosPipetteOnnxGenai {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     EndToEndLatencyOnnxGenaiIosPipetteOnnxGenai {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     // TensorRT Edge-LLM: the llama.cpp CLI VL cells' knobs. The engine build
@@ -424,6 +477,7 @@ pub enum BenchmarkFlags {
     VlThroughputTrtEdgellmGgufVision {
         http_timeout_seconds: Option<PositiveSeconds>,
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     VlMaxMemoryTrtEdgellmGgufVision {
@@ -435,6 +489,7 @@ pub enum BenchmarkFlags {
     VlThroughputUvOpenvinoOpenvino {
         http_timeout_seconds: Option<PositiveSeconds>,
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     VlMaxMemoryUvOpenvinoOpenvino {
@@ -494,22 +549,27 @@ pub enum BenchmarkFlags {
     // limit and `readiness`.
     PrefillThroughputAppleCoreAiMacosPipetteAppleCoreAi {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     DecodeThroughputAppleCoreAiMacosPipetteAppleCoreAi {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     EndToEndLatencyAppleCoreAiMacosPipetteAppleCoreAi {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     DecodeThroughputAppleFoundationAppleFoundationText {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
     EndToEndLatencyAppleFoundationAppleFoundationText {
         attempt_timeout_seconds: Option<PositiveSeconds>,
+        repetitions: Option<PositiveCount>,
         readiness: Option<ReadinessOverrides>,
     },
 }
@@ -1413,6 +1473,95 @@ impl BenchmarkFlags {
         }
     }
 
+    /// The measured reps the cell takes, on the cells that take a count; `None`
+    /// keeps the client's default.
+    pub fn repetitions(&self) -> Option<PositiveCount> {
+        if let BenchmarkFlags::PrefillThroughputLlamacppCliStockToolsGgufText {
+            repetitions, ..
+        }
+        | BenchmarkFlags::DecodeThroughputLlamacppCliStockToolsGgufText {
+            repetitions, ..
+        }
+        | BenchmarkFlags::EndToEndLatencyLlamacppCliStockToolsGgufText {
+            repetitions, ..
+        }
+        | BenchmarkFlags::VlThroughputLlamacppCliStockToolsGgufVision { repetitions, .. }
+        | BenchmarkFlags::AsrThroughputLlamacppCliStockToolsGgufVision {
+            repetitions, ..
+        }
+        | BenchmarkFlags::PrefillThroughputMlxMacosPipetteMlx { repetitions, .. }
+        | BenchmarkFlags::DecodeThroughputMlxMacosPipetteMlx { repetitions, .. }
+        | BenchmarkFlags::EndToEndLatencyMlxMacosPipetteMlx { repetitions, .. }
+        | BenchmarkFlags::VlThroughputMlxMacosPipetteMlx { repetitions, .. }
+        | BenchmarkFlags::PrefillThroughputLlamacppIosPipetteGgufText { repetitions, .. }
+        | BenchmarkFlags::DecodeThroughputLlamacppIosPipetteGgufText { repetitions, .. }
+        | BenchmarkFlags::EndToEndLatencyLlamacppIosPipetteGgufText { repetitions, .. }
+        | BenchmarkFlags::VlThroughputLlamacppIosPipetteGgufVision { repetitions, .. }
+        | BenchmarkFlags::AsrThroughputLlamacppIosPipetteGgufVision { repetitions, .. }
+        | BenchmarkFlags::PrefillThroughputMlxIosPipetteMlx { repetitions, .. }
+        | BenchmarkFlags::DecodeThroughputMlxIosPipetteMlx { repetitions, .. }
+        | BenchmarkFlags::EndToEndLatencyMlxIosPipetteMlx { repetitions, .. }
+        | BenchmarkFlags::PrefillThroughputLlamacppApkPipetteGgufText { repetitions, .. }
+        | BenchmarkFlags::DecodeThroughputLlamacppApkPipetteGgufText { repetitions, .. }
+        | BenchmarkFlags::EndToEndLatencyLlamacppApkPipetteGgufText { repetitions, .. }
+        | BenchmarkFlags::VlThroughputLlamacppApkPipetteGgufVision { repetitions, .. }
+        | BenchmarkFlags::PrefillThroughputDockerVllmTorch { repetitions, .. }
+        | BenchmarkFlags::DecodeThroughputDockerVllmTorch { repetitions, .. }
+        | BenchmarkFlags::PrefillThroughputUvVllmTorch { repetitions, .. }
+        | BenchmarkFlags::DecodeThroughputUvVllmTorch { repetitions, .. }
+        | BenchmarkFlags::PrefillThroughputDockerSglangTorch { repetitions, .. }
+        | BenchmarkFlags::DecodeThroughputDockerSglangTorch { repetitions, .. }
+        | BenchmarkFlags::PrefillThroughputUvSglangTorch { repetitions, .. }
+        | BenchmarkFlags::DecodeThroughputUvSglangTorch { repetitions, .. }
+        | BenchmarkFlags::EndToEndLatencyDockerVllmTorch { repetitions, .. }
+        | BenchmarkFlags::EndToEndLatencyUvVllmTorch { repetitions, .. }
+        | BenchmarkFlags::EndToEndLatencyDockerSglangTorch { repetitions, .. }
+        | BenchmarkFlags::EndToEndLatencyUvSglangTorch { repetitions, .. }
+        | BenchmarkFlags::PrefillThroughputUvOpenvinoOpenvino { repetitions, .. }
+        | BenchmarkFlags::DecodeThroughputUvOpenvinoOpenvino { repetitions, .. }
+        | BenchmarkFlags::EndToEndLatencyUvOpenvinoOpenvino { repetitions, .. }
+        | BenchmarkFlags::PrefillThroughputOvmsOpenvino { repetitions, .. }
+        | BenchmarkFlags::DecodeThroughputOvmsOpenvino { repetitions, .. }
+        | BenchmarkFlags::EndToEndLatencyOvmsOpenvino { repetitions, .. }
+        | BenchmarkFlags::PrefillThroughputUvOnnxGenaiOnnxGenai { repetitions, .. }
+        | BenchmarkFlags::DecodeThroughputUvOnnxGenaiOnnxGenai { repetitions, .. }
+        | BenchmarkFlags::EndToEndLatencyUvOnnxGenaiOnnxGenai { repetitions, .. }
+        | BenchmarkFlags::PrefillThroughputOnnxGenaiIosPipetteOnnxGenai {
+            repetitions, ..
+        }
+        | BenchmarkFlags::DecodeThroughputOnnxGenaiIosPipetteOnnxGenai {
+            repetitions, ..
+        }
+        | BenchmarkFlags::EndToEndLatencyOnnxGenaiIosPipetteOnnxGenai { repetitions, .. }
+        | BenchmarkFlags::VlThroughputTrtEdgellmGgufVision { repetitions, .. }
+        | BenchmarkFlags::VlThroughputUvOpenvinoOpenvino { repetitions, .. }
+        | BenchmarkFlags::PrefillThroughputAppleCoreAiMacosPipetteAppleCoreAi {
+            repetitions,
+            ..
+        }
+        | BenchmarkFlags::DecodeThroughputAppleCoreAiMacosPipetteAppleCoreAi {
+            repetitions,
+            ..
+        }
+        | BenchmarkFlags::EndToEndLatencyAppleCoreAiMacosPipetteAppleCoreAi {
+            repetitions,
+            ..
+        }
+        | BenchmarkFlags::DecodeThroughputAppleFoundationAppleFoundationText {
+            repetitions,
+            ..
+        }
+        | BenchmarkFlags::EndToEndLatencyAppleFoundationAppleFoundationText {
+            repetitions,
+            ..
+        } = self
+        {
+            *repetitions
+        } else {
+            None
+        }
+    }
+
     /// The host-readiness gate settings; `None` on cells that do not gate and
     /// when the cell set no override.
     pub fn readiness(&self) -> Option<&ReadinessOverrides> {
@@ -1553,6 +1702,8 @@ pub struct BenchmarkFlagRef {
     pub http_timeout_seconds: Option<PositiveSeconds>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt_timeout_seconds: Option<PositiveSeconds>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repetitions: Option<PositiveCount>,
     /// Obsolete, absorbed unread: queued specs and recorded results still
     /// carry it, and `deny_unknown_fields` would refuse the cell over it.
     #[serde(rename = "bench_timeout_seconds", default, skip_serializing)]
@@ -1730,6 +1881,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::PrefillThroughputLlamacppCliStockToolsGgufText {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1737,6 +1889,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::DecodeThroughputLlamacppCliStockToolsGgufText {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1744,6 +1897,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 BenchmarkFlags::EndToEndLatencyLlamacppCliStockToolsGgufText {
                     http_timeout_seconds: r.http_timeout_seconds,
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1751,6 +1905,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::PrefillThroughputMlxMacosPipetteMlx {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1758,6 +1913,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::DecodeThroughputMlxMacosPipetteMlx {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1765,6 +1921,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::EndToEndLatencyMlxMacosPipetteMlx {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1788,6 +1945,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::PrefillThroughputLlamacppIosPipetteGgufText {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1795,6 +1953,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::DecodeThroughputLlamacppIosPipetteGgufText {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1802,6 +1961,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::EndToEndLatencyLlamacppIosPipetteGgufText {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1809,6 +1969,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::VlThroughputLlamacppIosPipetteGgufVision {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1816,6 +1977,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::AsrThroughputLlamacppIosPipetteGgufVision {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1823,6 +1985,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::PrefillThroughputMlxIosPipetteMlx {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1830,6 +1993,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::DecodeThroughputMlxIosPipetteMlx {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1837,6 +2001,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::EndToEndLatencyMlxIosPipetteMlx {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1844,6 +2009,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::PrefillThroughputLlamacppApkPipetteGgufText {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1851,6 +2017,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::DecodeThroughputLlamacppApkPipetteGgufText {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1858,6 +2025,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::EndToEndLatencyLlamacppApkPipetteGgufText {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1865,6 +2033,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::VlThroughputLlamacppApkPipetteGgufVision {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1872,6 +2041,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::PrefillThroughputUvOpenvinoOpenvino {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1879,6 +2049,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::DecodeThroughputUvOpenvinoOpenvino {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1886,6 +2057,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::EndToEndLatencyUvOpenvinoOpenvino {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1893,6 +2065,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 BenchmarkFlags::PrefillThroughputOvmsOpenvino {
                     http_timeout_seconds: r.http_timeout_seconds,
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1900,6 +2073,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 BenchmarkFlags::DecodeThroughputOvmsOpenvino {
                     http_timeout_seconds: r.http_timeout_seconds,
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1907,6 +2081,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 BenchmarkFlags::EndToEndLatencyOvmsOpenvino {
                     http_timeout_seconds: r.http_timeout_seconds,
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1914,6 +2089,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::PrefillThroughputUvOnnxGenaiOnnxGenai {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1921,6 +2097,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::DecodeThroughputUvOnnxGenaiOnnxGenai {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1928,6 +2105,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::EndToEndLatencyUvOnnxGenaiOnnxGenai {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1935,6 +2113,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 BenchmarkFlags::PrefillThroughputDockerVllmTorch {
                     http_timeout_seconds: r.http_timeout_seconds,
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1942,6 +2121,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 BenchmarkFlags::DecodeThroughputDockerVllmTorch {
                     http_timeout_seconds: r.http_timeout_seconds,
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1949,6 +2129,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 BenchmarkFlags::PrefillThroughputUvVllmTorch {
                     http_timeout_seconds: r.http_timeout_seconds,
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1956,6 +2137,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 BenchmarkFlags::DecodeThroughputUvVllmTorch {
                     http_timeout_seconds: r.http_timeout_seconds,
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1963,6 +2145,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 BenchmarkFlags::PrefillThroughputDockerSglangTorch {
                     http_timeout_seconds: r.http_timeout_seconds,
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1970,6 +2153,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 BenchmarkFlags::DecodeThroughputDockerSglangTorch {
                     http_timeout_seconds: r.http_timeout_seconds,
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1977,6 +2161,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 BenchmarkFlags::PrefillThroughputUvSglangTorch {
                     http_timeout_seconds: r.http_timeout_seconds,
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1984,6 +2169,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 BenchmarkFlags::DecodeThroughputUvSglangTorch {
                     http_timeout_seconds: r.http_timeout_seconds,
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1991,6 +2177,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::PrefillThroughputOnnxGenaiIosPipetteOnnxGenai {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -1998,6 +2185,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::DecodeThroughputOnnxGenaiIosPipetteOnnxGenai {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -2005,6 +2193,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::EndToEndLatencyOnnxGenaiIosPipetteOnnxGenai {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -2012,6 +2201,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 BenchmarkFlags::EndToEndLatencyDockerVllmTorch {
                     http_timeout_seconds: r.http_timeout_seconds,
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -2019,6 +2209,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 BenchmarkFlags::EndToEndLatencyUvVllmTorch {
                     http_timeout_seconds: r.http_timeout_seconds,
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -2026,6 +2217,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 BenchmarkFlags::EndToEndLatencyDockerSglangTorch {
                     http_timeout_seconds: r.http_timeout_seconds,
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -2033,6 +2225,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 BenchmarkFlags::EndToEndLatencyUvSglangTorch {
                     http_timeout_seconds: r.http_timeout_seconds,
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -2041,6 +2234,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 BenchmarkFlags::VlThroughputLlamacppCliStockToolsGgufVision {
                     http_timeout_seconds: r.http_timeout_seconds,
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -2049,6 +2243,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 BenchmarkFlags::AsrThroughputLlamacppCliStockToolsGgufVision {
                     http_timeout_seconds: r.http_timeout_seconds,
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -2056,6 +2251,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 BenchmarkFlags::VlThroughputMlxMacosPipetteMlx {
                     http_timeout_seconds: r.http_timeout_seconds,
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -2127,6 +2323,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 BenchmarkFlags::VlThroughputTrtEdgellmGgufVision {
                     http_timeout_seconds: r.http_timeout_seconds,
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -2142,6 +2339,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 BenchmarkFlags::VlThroughputUvOpenvinoOpenvino {
                     http_timeout_seconds: r.http_timeout_seconds,
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -2333,6 +2531,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::PrefillThroughputAppleCoreAiMacosPipetteAppleCoreAi {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -2340,6 +2539,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::DecodeThroughputAppleCoreAiMacosPipetteAppleCoreAi {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -2347,6 +2547,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::EndToEndLatencyAppleCoreAiMacosPipetteAppleCoreAi {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -2354,6 +2555,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::DecodeThroughputAppleFoundationAppleFoundationText {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -2361,6 +2563,7 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 r.deny_http()?;
                 BenchmarkFlags::EndToEndLatencyAppleFoundationAppleFoundationText {
                     attempt_timeout_seconds: r.attempt_timeout_seconds,
+                    repetitions: r.repetitions,
                     readiness: r.readiness,
                 }
             }
@@ -2372,6 +2575,15 @@ impl TryFrom<BenchmarkFlagRef> for BenchmarkFlags {
                 });
             }
         };
+        // One check here rather than in every arm: few cells take a count.
+        if r.repetitions.is_some() && flags.repetitions().is_none() {
+            return Err(BenchmarkFlagsError::KnobNotAllowed {
+                knob: "repetitions",
+                benchmark: r.benchmark_type,
+                runtime: r.runtime_type,
+                model: r.model_type,
+            });
+        }
         Ok(flags)
     }
 }
@@ -2385,6 +2597,7 @@ impl From<BenchmarkFlags> for BenchmarkFlagRef {
             benchmark_type,
             http_timeout_seconds: f.http_timeout(),
             attempt_timeout_seconds: f.attempt_timeout(),
+            repetitions: f.repetitions(),
             _doomloop_obsolete: None,
             _bench_timeout_obsolete: None,
             readiness: f.readiness().cloned(),
@@ -2399,6 +2612,7 @@ mod submission_tests {
     fn prefill_flags(readiness: Option<ReadinessOverrides>) -> BenchmarkFlags {
         BenchmarkFlags::PrefillThroughputLlamacppCliStockToolsGgufText {
             attempt_timeout_seconds: None,
+            repetitions: None,
             readiness,
         }
     }
@@ -2425,6 +2639,7 @@ mod submission_tests {
     ) -> anyhow::Result<()> {
         let limited = BenchmarkFlags::PrefillThroughputLlamacppCliStockToolsGgufText {
             attempt_timeout_seconds: Some(PositiveSeconds::try_new(180)?),
+            repetitions: None,
             readiness: readiness.clone(),
         };
         let mut flags = serde_json::to_value(limited)?;
@@ -2496,6 +2711,7 @@ mod submission_tests {
             model_type: ModelType::GgufText,
             http_timeout_seconds: None,
             attempt_timeout_seconds: None,
+            repetitions: None,
             _doomloop_obsolete: None,
             _bench_timeout_obsolete: None,
             readiness: Some(ReadinessOverrides {
@@ -2530,6 +2746,7 @@ mod tests {
             benchmark_type,
             http_timeout_seconds: None,
             attempt_timeout_seconds: None,
+            repetitions: None,
             _doomloop_obsolete: None,
             _bench_timeout_obsolete: None,
             readiness: None,
@@ -2699,6 +2916,7 @@ mod tests {
         let flags = BenchmarkFlags::EndToEndLatencyLlamacppCliStockToolsGgufText {
             http_timeout_seconds: None,
             attempt_timeout_seconds: None,
+            repetitions: None,
             readiness: None,
         };
         let (runtime, model): (Runtime, Model) = (toml::from_str(runtime)?, toml::from_str(model)?);
@@ -2725,6 +2943,62 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// The cells that measure reps take a count and keep it; a single run or
+    /// a traversal refuses one.
+    #[rstest::rstest]
+    #[case::prefill(
+        BenchmarkType::PrefillThroughput,
+        RuntimeType::LlamacppCliStockTools,
+        ModelType::GgufText,
+        true
+    )]
+    #[case::vl_throughput(
+        BenchmarkType::VlThroughput,
+        RuntimeType::MlxMacosPipette,
+        ModelType::Mlx,
+        true
+    )]
+    #[case::max_memory(
+        BenchmarkType::MaxMemoryUsage,
+        RuntimeType::LlamacppCliStockTools,
+        ModelType::GgufText,
+        false
+    )]
+    #[case::vl_spec_decode(
+        BenchmarkType::VlSpecDecode,
+        RuntimeType::MlxMacosPipette,
+        ModelType::Mlx,
+        false
+    )]
+    fn repetitions_are_taken_by_cells_that_measure_reps(
+        #[case] benchmark: BenchmarkType,
+        #[case] runtime: RuntimeType,
+        #[case] model: ModelType,
+        #[case] taken: bool,
+    ) -> anyhow::Result<()> {
+        let mut r = cell_ref(benchmark, runtime, model);
+        let count = PositiveCount::try_new(3)?;
+        r.repetitions = Some(count);
+        match BenchmarkFlags::try_from(r) {
+            Ok(flags) => {
+                assert!(taken);
+                assert_eq!(flags.repetitions(), Some(count));
+                assert_eq!(BenchmarkFlagRef::from(flags).repetitions, Some(count));
+            }
+            Err(error) => {
+                assert!(!taken);
+                assert!(matches!(
+                    error,
+                    BenchmarkFlagsError::KnobNotAllowed {
+                        knob: "repetitions",
+                        ..
+                    }
+                ));
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -2936,6 +3210,7 @@ mod tests {
     const PROBES: &[(&str, &str)] = &[
         ("http_timeout_seconds", "600"),
         ("attempt_timeout_seconds", "1800"),
+        ("repetitions", "3"),
         ("readiness", "{ max_wait_secs = 120 }"),
     ];
 
@@ -2943,56 +3218,58 @@ mod tests {
     /// not derived, so a variant's field change without an edit here fails.
     #[rustfmt::skip]
     const CELLS: &[(&str, &str, &str, &[&str])] = &[
-        ("prefill_throughput", "llamacpp_cli_stock_tools", "gguf_text", &["attempt_timeout_seconds", "readiness"]),
-        ("decode_throughput", "llamacpp_cli_stock_tools", "gguf_text", &["attempt_timeout_seconds", "readiness"]),
+        ("prefill_throughput", "llamacpp_cli_stock_tools", "gguf_text",
+         &["attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("decode_throughput", "llamacpp_cli_stock_tools", "gguf_text",
+         &["attempt_timeout_seconds", "repetitions", "readiness"]),
         ("end_to_end_latency", "llamacpp_cli_stock_tools", "gguf_text",
-         &["http_timeout_seconds", "attempt_timeout_seconds", "readiness"]),
+         &["http_timeout_seconds", "attempt_timeout_seconds", "repetitions", "readiness"]),
         ("asr_throughput", "llamacpp_cli_stock_tools", "gguf_vision",
-         &["http_timeout_seconds", "attempt_timeout_seconds", "readiness"]),
-        ("prefill_throughput", "mlx_macos_pipette", "mlx", &["attempt_timeout_seconds", "readiness"]),
-        ("decode_throughput", "mlx_macos_pipette", "mlx", &["attempt_timeout_seconds", "readiness"]),
-        ("end_to_end_latency", "mlx_macos_pipette", "mlx", &["attempt_timeout_seconds", "readiness"]),
-        ("prefill_throughput", "llamacpp_ios_pipette", "gguf_text", &["attempt_timeout_seconds", "readiness"]),
-        ("decode_throughput", "llamacpp_ios_pipette", "gguf_text", &["attempt_timeout_seconds", "readiness"]),
-        ("end_to_end_latency", "llamacpp_ios_pipette", "gguf_text", &["attempt_timeout_seconds", "readiness"]),
-        ("vl_throughput", "llamacpp_ios_pipette", "gguf_vision", &["attempt_timeout_seconds", "readiness"]),
-        ("asr_throughput", "llamacpp_ios_pipette", "gguf_vision", &["attempt_timeout_seconds", "readiness"]),
+         &["http_timeout_seconds", "attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("prefill_throughput", "mlx_macos_pipette", "mlx", &["attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("decode_throughput", "mlx_macos_pipette", "mlx", &["attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("end_to_end_latency", "mlx_macos_pipette", "mlx", &["attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("prefill_throughput", "llamacpp_ios_pipette", "gguf_text", &["attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("decode_throughput", "llamacpp_ios_pipette", "gguf_text", &["attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("end_to_end_latency", "llamacpp_ios_pipette", "gguf_text", &["attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("vl_throughput", "llamacpp_ios_pipette", "gguf_vision", &["attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("asr_throughput", "llamacpp_ios_pipette", "gguf_vision", &["attempt_timeout_seconds", "repetitions", "readiness"]),
         ("vl_spec_decode", "llamacpp_ios_pipette", "gguf_vision", &["readiness"]),
         ("vl_spec_decode", "llamacpp_ios_pipette", "gguf_vision_speculative",
          &["readiness"]),
-        ("prefill_throughput", "mlx_ios_pipette", "mlx", &["attempt_timeout_seconds", "readiness"]),
-        ("decode_throughput", "mlx_ios_pipette", "mlx", &["attempt_timeout_seconds", "readiness"]),
-        ("end_to_end_latency", "mlx_ios_pipette", "mlx", &["attempt_timeout_seconds", "readiness"]),
-        ("prefill_throughput", "llamacpp_apk_pipette", "gguf_text", &["attempt_timeout_seconds", "readiness"]),
-        ("decode_throughput", "llamacpp_apk_pipette", "gguf_text", &["attempt_timeout_seconds", "readiness"]),
-        ("end_to_end_latency", "llamacpp_apk_pipette", "gguf_text", &["attempt_timeout_seconds", "readiness"]),
-        ("vl_throughput", "llamacpp_apk_pipette", "gguf_vision", &["attempt_timeout_seconds", "readiness"]),
-        ("prefill_throughput", "docker_vllm", "torch", &["http_timeout_seconds", "attempt_timeout_seconds", "readiness"]),
-        ("decode_throughput", "docker_vllm", "torch", &["http_timeout_seconds", "attempt_timeout_seconds", "readiness"]),
-        ("end_to_end_latency", "docker_vllm", "torch", &["http_timeout_seconds", "attempt_timeout_seconds", "readiness"]),
-        ("prefill_throughput", "uv_vllm", "torch", &["http_timeout_seconds", "attempt_timeout_seconds", "readiness"]),
-        ("decode_throughput", "uv_vllm", "torch", &["http_timeout_seconds", "attempt_timeout_seconds", "readiness"]),
-        ("end_to_end_latency", "uv_vllm", "torch", &["http_timeout_seconds", "attempt_timeout_seconds", "readiness"]),
-        ("prefill_throughput", "docker_sglang", "torch", &["http_timeout_seconds", "attempt_timeout_seconds", "readiness"]),
-        ("decode_throughput", "docker_sglang", "torch", &["http_timeout_seconds", "attempt_timeout_seconds", "readiness"]),
-        ("end_to_end_latency", "docker_sglang", "torch", &["http_timeout_seconds", "attempt_timeout_seconds", "readiness"]),
-        ("prefill_throughput", "uv_sglang", "torch", &["http_timeout_seconds", "attempt_timeout_seconds", "readiness"]),
-        ("decode_throughput", "uv_sglang", "torch", &["http_timeout_seconds", "attempt_timeout_seconds", "readiness"]),
-        ("end_to_end_latency", "uv_sglang", "torch", &["http_timeout_seconds", "attempt_timeout_seconds", "readiness"]),
-        ("prefill_throughput", "uv_openvino", "openvino", &["attempt_timeout_seconds", "readiness"]),
-        ("decode_throughput", "uv_openvino", "openvino", &["attempt_timeout_seconds", "readiness"]),
-        ("end_to_end_latency", "uv_openvino", "openvino", &["attempt_timeout_seconds", "readiness"]),
-        ("prefill_throughput", "ovms", "openvino", &["http_timeout_seconds", "attempt_timeout_seconds", "readiness"]),
-        ("decode_throughput", "ovms", "openvino", &["http_timeout_seconds", "attempt_timeout_seconds", "readiness"]),
-        ("end_to_end_latency", "ovms", "openvino", &["http_timeout_seconds", "attempt_timeout_seconds", "readiness"]),
-        ("prefill_throughput", "uv_onnx_genai", "onnx_genai", &["attempt_timeout_seconds", "readiness"]),
-        ("decode_throughput", "uv_onnx_genai", "onnx_genai", &["attempt_timeout_seconds", "readiness"]),
-        ("end_to_end_latency", "uv_onnx_genai", "onnx_genai", &["attempt_timeout_seconds", "readiness"]),
-        ("prefill_throughput", "onnx_genai_ios_pipette", "onnx_genai", &["attempt_timeout_seconds", "readiness"]),
-        ("decode_throughput", "onnx_genai_ios_pipette", "onnx_genai", &["attempt_timeout_seconds", "readiness"]),
-        ("end_to_end_latency", "onnx_genai_ios_pipette", "onnx_genai", &["attempt_timeout_seconds", "readiness"]),
+        ("prefill_throughput", "mlx_ios_pipette", "mlx", &["attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("decode_throughput", "mlx_ios_pipette", "mlx", &["attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("end_to_end_latency", "mlx_ios_pipette", "mlx", &["attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("prefill_throughput", "llamacpp_apk_pipette", "gguf_text", &["attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("decode_throughput", "llamacpp_apk_pipette", "gguf_text", &["attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("end_to_end_latency", "llamacpp_apk_pipette", "gguf_text", &["attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("vl_throughput", "llamacpp_apk_pipette", "gguf_vision", &["attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("prefill_throughput", "docker_vllm", "torch", &["http_timeout_seconds", "attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("decode_throughput", "docker_vllm", "torch", &["http_timeout_seconds", "attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("end_to_end_latency", "docker_vllm", "torch", &["http_timeout_seconds", "attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("prefill_throughput", "uv_vllm", "torch", &["http_timeout_seconds", "attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("decode_throughput", "uv_vllm", "torch", &["http_timeout_seconds", "attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("end_to_end_latency", "uv_vllm", "torch", &["http_timeout_seconds", "attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("prefill_throughput", "docker_sglang", "torch", &["http_timeout_seconds", "attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("decode_throughput", "docker_sglang", "torch", &["http_timeout_seconds", "attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("end_to_end_latency", "docker_sglang", "torch", &["http_timeout_seconds", "attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("prefill_throughput", "uv_sglang", "torch", &["http_timeout_seconds", "attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("decode_throughput", "uv_sglang", "torch", &["http_timeout_seconds", "attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("end_to_end_latency", "uv_sglang", "torch", &["http_timeout_seconds", "attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("prefill_throughput", "uv_openvino", "openvino", &["attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("decode_throughput", "uv_openvino", "openvino", &["attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("end_to_end_latency", "uv_openvino", "openvino", &["attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("prefill_throughput", "ovms", "openvino", &["http_timeout_seconds", "attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("decode_throughput", "ovms", "openvino", &["http_timeout_seconds", "attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("end_to_end_latency", "ovms", "openvino", &["http_timeout_seconds", "attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("prefill_throughput", "uv_onnx_genai", "onnx_genai", &["attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("decode_throughput", "uv_onnx_genai", "onnx_genai", &["attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("end_to_end_latency", "uv_onnx_genai", "onnx_genai", &["attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("prefill_throughput", "onnx_genai_ios_pipette", "onnx_genai", &["attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("decode_throughput", "onnx_genai_ios_pipette", "onnx_genai", &["attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("end_to_end_latency", "onnx_genai_ios_pipette", "onnx_genai", &["attempt_timeout_seconds", "repetitions", "readiness"]),
         ("vl_throughput", "llamacpp_cli_stock_tools", "gguf_vision",
-         &["http_timeout_seconds", "attempt_timeout_seconds", "readiness"]),
+         &["http_timeout_seconds", "attempt_timeout_seconds", "repetitions", "readiness"]),
         // vlm-eval: an HTTP server run, same shape as vl_throughput — the
         // vision tower runs thousands of images back-to-back, so the
         // readiness gate matters here as much as on the timing cells.
@@ -3000,7 +3277,7 @@ mod tests {
          &["http_timeout_seconds", "readiness"]),
         ("asr_eval", "llamacpp_cli_stock_tools", "gguf_vision",
          &["http_timeout_seconds", "readiness"]),
-        ("vl_throughput", "mlx_macos_pipette", "mlx", &["http_timeout_seconds", "attempt_timeout_seconds", "readiness"]),
+        ("vl_throughput", "mlx_macos_pipette", "mlx", &["http_timeout_seconds", "attempt_timeout_seconds", "repetitions", "readiness"]),
         ("decision_latency", "llamacpp_cli_stock_tools", "gguf_text",
          &["http_timeout_seconds", "attempt_timeout_seconds", "readiness"]),
         ("decision_latency", "llamacpp_cli_stock_tools", "gguf_vision",
@@ -3011,11 +3288,11 @@ mod tests {
          &["http_timeout_seconds", "attempt_timeout_seconds"]),
         ("vl_max_memory", "llamacpp_cli_stock_tools", "gguf_vision",
          &["http_timeout_seconds", "attempt_timeout_seconds"]),
-        ("vl_throughput", "trt_edgellm", "gguf_vision", &["http_timeout_seconds", "attempt_timeout_seconds", "readiness"]),
+        ("vl_throughput", "trt_edgellm", "gguf_vision", &["http_timeout_seconds", "attempt_timeout_seconds", "repetitions", "readiness"]),
         ("vl_max_memory", "trt_edgellm", "gguf_vision",
          &["http_timeout_seconds", "attempt_timeout_seconds"]),
         ("vl_throughput", "uv_openvino", "openvino",
-         &["http_timeout_seconds", "attempt_timeout_seconds", "readiness"]),
+         &["http_timeout_seconds", "attempt_timeout_seconds", "repetitions", "readiness"]),
         ("vl_max_memory", "uv_openvino", "openvino",
          &["http_timeout_seconds", "attempt_timeout_seconds"]),
         ("asr_max_memory", "llamacpp_cli_stock_tools", "gguf_vision",
@@ -3062,11 +3339,11 @@ mod tests {
         ("vl_max_memory", "mlx_macos_pipette", "mlx", &["attempt_timeout_seconds"]),
         ("vl_max_memory", "llamacpp_ios_pipette", "gguf_vision", &["attempt_timeout_seconds"]),
         ("asr_max_memory", "llamacpp_ios_pipette", "gguf_vision", &["attempt_timeout_seconds"]),
-        ("prefill_throughput", "core_ai_macos_pipette", "core_ai", &["attempt_timeout_seconds", "readiness"]),
-        ("decode_throughput", "core_ai_macos_pipette", "core_ai", &["attempt_timeout_seconds", "readiness"]),
-        ("end_to_end_latency", "core_ai_macos_pipette", "core_ai", &["attempt_timeout_seconds", "readiness"]),
-        ("decode_throughput", "apple_foundation", "apple_foundation_text", &["attempt_timeout_seconds", "readiness"]),
-        ("end_to_end_latency", "apple_foundation", "apple_foundation_text", &["attempt_timeout_seconds", "readiness"]),
+        ("prefill_throughput", "core_ai_macos_pipette", "core_ai", &["attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("decode_throughput", "core_ai_macos_pipette", "core_ai", &["attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("end_to_end_latency", "core_ai_macos_pipette", "core_ai", &["attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("decode_throughput", "apple_foundation", "apple_foundation_text", &["attempt_timeout_seconds", "repetitions", "readiness"]),
+        ("end_to_end_latency", "apple_foundation", "apple_foundation_text", &["attempt_timeout_seconds", "repetitions", "readiness"]),
     ];
 
     fn axes_wire(benchmark: &str, runtime: &str, model: &str) -> String {

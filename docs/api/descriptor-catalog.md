@@ -87,7 +87,8 @@ catalog read gives a new digest. Each signed logo request checks the caller's
 current access.
 
 A model member gives its download size in bytes in `size_bytes`. When the
-size is unknown, including for vault model members, the value is `null`.
+size is unknown, including for vault model members, the value is `null`. A
+system model, such as `apple_foundation_text`, has `0`.
 Runtime members omit the field. For a Hugging Face model, the server reads
 the file sizes at the pinned commit when it adds the member. For GGUF, it
 adds the sizes of the files named in the descriptor. For directory formats,

@@ -1,5 +1,5 @@
 //! `GET /datasets/{benchmark_id}`: a corpus served from the cache only on a
-//! fresh `ok` probe verdict (`docs/design/vl-spec-decode-dataset-delivery.md`).
+//! fresh `ok` probe verdict (`docs/dataset-delivery.md`).
 //! Each test writes the artifact and its verdict straight into the store; the
 //! route never reaches an upstream.
 

@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use toml::Table;
 
 use pipette_plan_types::{
-    BatchSize, BenchmarkDefinition, BenchmarkEntry, BenchmarkId, BenchmarkParams, BenchmarkType,
-    Dataset, DecisionBenchmark, OrgId, VlmEvalRecipe, VlmPromptProfile,
+    BatchSize, BenchmarkDefinition, BenchmarkEntry, BenchmarkId, BenchmarkIdError, BenchmarkParams,
+    BenchmarkType, Dataset, DecisionBenchmark, OrgId, SessionBenchmark, VlmEvalRecipe,
+    VlmPromptProfile,
 };
 
 /// Wire fields every submission may report, whatever it measured: the scorer
@@ -584,6 +585,41 @@ pub fn load_catalog(benchmarks_dir: &Path) -> anyhow::Result<HashMap<BenchmarkId
     Ok(load.catalog)
 }
 
+/// The id of the public catalog's session entry. The `spec.benchmark` of a
+/// session job names it.
+pub const SESSION_BENCHMARK_ID: &str = "session";
+
+/// The largest session duration for which the warehouse's Float32 metric
+/// represents every whole number of seconds exactly.
+pub const MAX_SESSION_DURATION_SECS: u64 = 1 << f32::MANTISSA_DIGITS;
+
+/// The public catalog's session entry. The server builds it, so it does not
+/// come from the store.
+pub fn session_benchmark() -> Result<Benchmark, BenchmarkIdError> {
+    Ok(Benchmark {
+        def: BenchmarkDefinition::Session(SessionBenchmark {
+            benchmark_id: BenchmarkId::try_new(SESSION_BENCHMARK_ID)?,
+        }),
+        org_id: None,
+    })
+}
+
+/// Add the built-in session entry to the catalog. It replaces a stored entry
+/// that has the same ID.
+pub fn with_session_entry(
+    mut catalog: HashMap<BenchmarkId, Benchmark>,
+) -> Result<HashMap<BenchmarkId, Benchmark>, BenchmarkIdError> {
+    let session = session_benchmark()?;
+    let benchmark_id = session.benchmark_id().clone();
+    if catalog.insert(benchmark_id.clone(), session).is_some() {
+        tracing::warn!(
+            %benchmark_id,
+            "a stored benchmark has the id of the built-in session entry and is not served"
+        );
+    }
+    Ok(catalog)
+}
+
 /// Why a vlm_eval entry's recipe cannot be published.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RecipeError {
@@ -699,6 +735,21 @@ mod tests {
             anyhow::ensure!(b.params().benchmark_type() == b.benchmark_type());
             Ok(())
         })
+    }
+
+    #[test]
+    fn session_entry_replaces_a_stored_entry_with_its_id() -> anyhow::Result<()> {
+        let id = BenchmarkId::try_new(SESSION_BENCHMARK_ID)?;
+        let stored = Benchmark::from_toml(
+            SESSION_BENCHMARK_ID,
+            "benchmark_type = \"prefill_throughput\"\nparameter_prefill_tokens = 256",
+        )?;
+        let catalog = with_session_entry(HashMap::from([(id.clone(), stored)]))?;
+        anyhow::ensure!(catalog.len() == 1);
+        anyhow::ensure!(catalog.get(&id) == Some(&session_benchmark()?));
+        anyhow::ensure!(catalog[&id].benchmark_type() == BenchmarkType::Session);
+        anyhow::ensure!(catalog[&id].org_id.is_none());
+        Ok(())
     }
 
     /// The public examples hold no vlm_eval entry: copied into a server's

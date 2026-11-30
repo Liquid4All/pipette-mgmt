@@ -3,41 +3,72 @@
 This document specifies the job queue, where a plan's jobs wait to be run,
 and the claim, heartbeat and failure protocol that hands them to devices.
 
-The job queue is a set of PostgreSQL tables in `[database]`. The schema is
-`crates/pipette-store-sql/migrations/`.
-The wire contract of each device route is [httpapi.md §2](httpapi.md#2-endpoints),
-and how a device should drive it is [client-integration.md](client-integration.md).
-Which client may run which job is [plan-ingestion.md §5](plan-ingestion.md#5-capability-matching).
+The job queue is a set of PostgreSQL tables in `[database]`, next to the plans,
+the job sources and the job-plan membership ([Tables](#tables)). It was on the
+object store, where every claim and every `queue-maintenance` run listed whole
+keyspaces, a filter by plan read every queued job, and a change to several keys
+needed a hand-made crash-safe order. In the database each transition is one
+statement or one transaction, and a job's delete takes its markers with it.
+
+Related facts live elsewhere:
+
+- the wire contract of each device route: [httpapi.md §2](httpapi.md#2-endpoints)
+- how a device should drive it: [client-integration.md](client-integration.md)
+- which client may run which job: [plan-ingestion.md §5](plan-ingestion.md#5-capability-matching)
+- the tables: the migrations in
+  [`crates/pipette-store-sql/migrations/`](../crates/pipette-store-sql/migrations/)
+- the lease, deadline and loss settings: `Config` in
+  [`crates/pipette-core/src/config.rs`](../crates/pipette-core/src/config.rs)
+- the `queue-maintenance` and `plans` commands: [cli.md](cli.md)
 
 ## Processes
 
-Five actors touch the queue. All of them are `pipette-mgmt`.
-
-| Actor | Process | Replicas | Responsibilities |
-|-------|---------|----------|-----------------|
-| **Plan ingestion** | `pipette-mgmt serve` (the campaign routes), or the `campaigns` commands | Any | Stages job bodies in `queue_tmp` and promotes them into `queue_jobs` ([plan-ingestion.md §8](plan-ingestion.md#8-ingestion-flow-atomic-ish)) |
-| **Management server** | `pipette-mgmt serve` | One or more | The device routes: claim, heartbeat, reclaim, and result submission |
-| **Submission processor** | `pipette-mgmt process-submissions` (cron; `score` alias) | One at a time | Routes eval submissions, scores non-evals, finalizes scored evals, writes to the warehouse |
-| **Eval scorer** | `pipette-mgmt score-eval` (cron) | One at a time | Drains `submissions/score-queue/to_do/`, calls the upstream scoring service, and stages eval scores for finalization |
-| **Queue maintenance** | `pipette-mgmt queue-maintenance` (cron) | One at a time | Recycles expired leases, retires jobs, deletes stale staged bodies, maintains the eligible index (sole writer), and repairs pending submission outcomes |
-
-Plan ingestion is the only writer that promotes a new job into the queue.
+[architecture.md](architecture.md) lists the processes. Plan ingestion, the
+campaign routes of `serve` or the `campaigns` commands, is the only writer that
+promotes a new job into the queue
+([plan-ingestion.md §8](plan-ingestion.md#8-ingestion-flow-atomic-ish)).
 
 **Multiple `serve` replicas** need no coordination. Every queue transition is
 a database write, submission keys are unique `job_id`s, and each ingest mints
 its own `plan_id` and `job_id`s. `serve` replicas never write the eligible
 index.
 
-`process-submissions`, `score-eval` and `queue-maintenance` each run **once per
-schedule interval**, not once per `serve` replica. See
-[operations.md §3](operations.md#3-cron-setup).
-
 A job is a row of `queue_jobs`. A row with no lease holder is **available**,
 and a row with a holder is **leased**. A claim and a reclaim run at
 `READ COMMITTED` and lock the job row with `FOR UPDATE SKIP LOCKED`, so a claim
-skips the rows that other claims hold. Every other store write runs at
-`REPEATABLE READ`
-([design/sql-record-store.md](design/sql-record-store.md)).
+skips the rows that other claims hold ([One lease per client](#one-lease-per-client)
+gives the reason). Every other store write runs at `REPEATABLE READ`
+([storage.md §6](storage.md#record-writes-take-no-locks)).
+
+## Tables
+
+The definitions are the migrations in
+[`crates/pipette-store-sql/migrations/`](../crates/pipette-store-sql/migrations/).
+A body is `text`, not `jsonb`, so the store can report a corrupt body rather
+than refuse to store it.
+
+| Table | One row per |
+|---|---|
+| `queue_jobs` | queued job: its body, deadline, lease holder, lease start and expiry, session reservation flag, reindex flag and revision, and columns derived from the body (matcher clauses, model and runtime keys, family and sizes, and a session's `max_duration`) |
+| `queue_tmp` | body staged before its promote |
+| `queue_eligibility` | worker and job it may claim |
+| `queue_denials` | job and client that reported a retriable failure of it |
+| `queue_lost_leases` | lease that ended without a result |
+| `queue_client_last_grant` | client: the model and runtime keys of its last grant |
+| `queue_reindex_requests` | pending reindex request of a client |
+| `queue_workers` | worker that the last `queue-maintenance` run indexed |
+| `client_liveness` | client: the time of its last signed request |
+| `plan_index_gc_candidates` | plan-index key a run found orphaned; a run that finds it again deletes it |
+
+The delete of a `queue_jobs` row cascades to its eligibility, denial and
+lost-lease rows, and the delete of a client to its liveness and last-grant
+rows. No foreign key goes from `job_plans` to `queue_jobs`: a membership marker
+outlives the job row, and `queue-maintenance` collects it later.
+
+The store binds every lease expiry and deadline cut to the whole second, so a
+claim and a later recycle that pass the same raw time name the same row. Reads
+and deletes of available jobs match only rows with no lease holder, so a job
+out on lease never reads as queued and retiring a job never deletes a lease.
 
 ## Jobs
 
@@ -130,6 +161,17 @@ A client rebuild reads each distinct set of stored matcher clauses. It
 matches each set once and inserts eligibility rows for those jobs in a batch.
 It reads no job bodies. The run still lists every available job.
 
+The matching stays in Rust (`job_matches_client`); SQL only stores its result.
+The stored clauses are the generated column `queue_jobs.match_clauses`: the six
+top-level matcher fields (`requires`, `any_of`, `excludes`, `exclude_clients`,
+`not_all_of`, `clients`), with absent keys and JSON nulls kept. It is SQL NULL
+when the body is not valid JSON or a matcher value does not fit in `jsonb`
+(other fields may hold escapes such as `\u0000` that `jsonb` refuses). A client
+rebuild then leaves the job out, and the job keeps its reindex flag. A
+migration that adds or changes a generated column rewrites `queue_jobs` under
+a lock, so time it on a copy with production's row count and body sizes before
+it ships.
+
 ### The reindex gate
 
 A device-profile or capability change (`PATCH /clients/me`, or registration)
@@ -138,9 +180,9 @@ it.
 
 - The change **relinquishes every lease the client holds**, before the new
   profile is persisted. A lease was granted against the old profile, and a
-  client must not continue a job it may no longer match. Each job returns to
-  the queue with no denial, so the client can claim it again once
-  re-indexed. A lease whose job already has a submission record is deleted
+  client must not continue a job it may no longer match. A benchmark can return
+  to the queue with no denial. A delivered session ends immediately, and
+  maintenance records `lease_lost`. A lease whose job already has a submission record is deleted
   instead, so a finished job never becomes claimable again.
 - While the gate is up, every plan operation is refused **without changing a
   lease**: `claim` answers `204`; `heartbeat`, `reclaim` (both paths) and
@@ -153,8 +195,8 @@ it.
   newer than the record it evaluated, and back-to-back changes need no
   serialization.
 
-A client that wants to hand back a job without changing its profile reports a
-retriable failure instead, which does write a denial. A refused
+A client can hand back a benchmark job by reporting a retriable failure,
+which writes a denial. A session failure is final. A refused
 heartbeat is a protocol violation: the client ran work while its own profile
 update relinquished it. The gate costs at most one cron interval.
 
@@ -169,40 +211,52 @@ two things before it selects a job.
    and its job goes back to the queue, or retires once its losses reach the
    limit. A heartbeat on a settled lease finds no lease,
    so it cannot give the client a second live lease.
-2. **An existing lease.** Claim is **idempotent**. A client that holds a live
-   lease gets that same job back, with `time_window` set to the
-   lease's *remaining* life. The lease is not renewed. The innocent cause is a
-   claim whose response was lost: the client never learned the `job_id`, so it
-   cannot `reclaim`. Leaving the expiry alone keeps a crash-looping client from
-   extending the job: the lease lapses on schedule and a healthy client gets it.
+2. **An existing lease.** The server can return the live lease with
+   `time_window` set to its remaining life. This recovers a lost benchmark
+   claim response when the job's loss limit allows it. The expiry stays the same,
+   so repeated claims cannot extend the lease. For a session, the first
+   re-poll consumes the one allowed loss and returns `204`.
    The server checks vault access before it counts a hand-back as lost. A vault
-   refusal recycles the lease without another loss. Each permitted hand-back
+   refusal releases the lease. Each permitted hand-back
    counts the lease as lost, once per lease, and a job out of
    losses is withheld with `204` ([Heartbeat timeout](#heartbeat-timeout-dead-device)).
 
 A device that crashes or disconnects on every run needs no operator action.
 Each idempotent hand-back counts one lost lease against the job. The server
-withholds the job, then retires it at `plan_lost_lease_limit`
+withholds the job, then retires it at its loss limit
 ([Heartbeat timeout](#heartbeat-timeout-dead-device)).
 The claim cannot grant a second live lease: one transaction handles the claims
 of a device one at a time.
 
 Otherwise the server selects among the client's eligibility rows. It skips a
 leased job, a job the client denied (a `queue_denials` row), and a job past its
-`expires_at`, even one `queue-maintenance` has not swept yet. Queue maintenance withholds eligibility rows for jobs held only by creating or missing
-plans ([Committed filings](#committed-filings)). A grant, or a lease
-already held, whose job names a vault resource the client may not fetch goes
-back to the queue, denied to the client, and the claim moves on; a failed check
-puts it back without the denial. Heartbeat and reclaim refuse such a lease with
-`403` and put it back the same way, denied
+`expires_at`, even one `queue-maintenance` has not swept yet. It also skips a
+session job if the client lacks `host_sessions` or `perform_work`. The
+server checks both permissions together in the grant transaction.
+The client keeps an existing session lease if an operator revokes
+`host_sessions`. Queue maintenance withholds eligibility rows for jobs held only
+by creating or missing plans ([Committed filings](#committed-filings)). A grant, or a lease
+already held, whose job names a vault resource the client may not fetch is
+released and denied to the client. A failed grant check releases the job
+without a denial. Heartbeat and reclaim refuse an out-of-reach job with
+`403` and release its lease
 ([Vault](api/vault.md#who-may-do-what)).
 
-**Selection order.** Soonest-expiring first, `never` last, by the deadline of
+A session reservation becomes deliverable after the claim checks pass.
+Releasing a reservation puts the job back in the queue. Releasing a delivered
+session, including on device deletion or loss of vault access, expires its
+lease immediately for retirement.
+
+**Selection order.** A session job goes first, ahead of every benchmark job,
+whatever its deadline. A session job is a job whose `spec.benchmark` is
+`session` and whose `spec.max_duration` is a positive integer number of seconds.
+The device finishes its current benchmark. It can claim the session after that. Among the session jobs, and among the other
+jobs, the order continues by deadline. Soonest-expiring first, `never` last, by the deadline of
 each job. A job several plans hold goes by the most urgent of them: its
 deadline is the earliest of their horizons ([Expiration](#expiration)). One
-ingest stamps many jobs with the same deadline. Within a tier and after the smaller runs (**Smaller runs
-first**, below), a job goes sooner the fewer other clients lease a job of its
-model. The count covers only the live leases of jobs the claiming
+ingest stamps many jobs with the same deadline. Within a tier, a family's
+smaller runs go first (**Smaller runs first**, below). Next, a job goes sooner
+the fewer other clients lease a job of its model. The count covers only the live leases of jobs the claiming
 client is eligible for, so a device that runs the same model for another
 device type does not count. A client rebuild writes no rows for leased jobs, so
 after one the count misses the jobs other devices already run until they finish
@@ -217,11 +271,25 @@ models tie, the order is:
 So devices that hold one model spread across the models of their campaign. On
 a tie a device keeps the model it holds instead of downloading another. It
 moves when its model has no claimable job, or when more devices run its model
-than another one. Random order within each group reduces simultaneous attempts
+than another one. The count starts from the leased rows and probes the
+client's eligibility for each. On 2026-11-11, over 15,000 queued jobs all
+eligible for one client and 10 other devices leasing, it moved the pick from
+97-100 ms to 104-108 ms; for a client eligible for 1,875 of them, about one
+phone campaign, from 14.4-15.5 ms to 15.0-16.3 ms. Random order within each group reduces simultaneous attempts
 by idle clients to claim the same `job_id`. The client holds what its claim
 body advertises. Without that body, it holds the model and runtime of its last
-granted job, unless it reported a failure of that job, or lost its lease and
-did not reclaim the job ([sql-job-queue.md](design/sql-job-queue.md), **Claim affinity**).
+granted job (`queue_client_last_grant`), unless it reported a failure of that
+job, or lost its lease and did not reclaim the job: after either, it may no
+longer have the job's files. A claim grant and a reclaim both write the row.
+Only the last grant is kept, because the server cannot know what the client
+deleted before it.
+
+A job's model key and runtime key are generated columns of `queue_jobs`: the
+md5 of the `jsonb` text of `spec.model` and of `spec.runtime`. `jsonb` sorts
+object keys, so whitespace and key order do not change a key. An advertised
+descriptor gets its key from the same SQL function, so the two match exactly.
+A body that `jsonb` cannot represent gets no keys, and its job stays claimable
+with no preference; an advertised descriptor with no key matches no job.
 
 **Smaller runs first.** Within one deadline and before
 the download preference, a job goes sooner the fewer smaller runs of its family
@@ -246,8 +314,16 @@ sizes of each type:
 | `eval`, `vlm_eval`, `asr_eval`, `vl_spec_decode` | none: in no family |
 
 Ingestion stores the family and the sizes with each job whose type has sizes.
-Every other job and every job queued before migration 0035 is in no family
-and ranks first. Known limits:
+The family key is the cell digest of the job with its sizes left out of the
+benchmark's parameters and its campaign id added. Every other job and every
+job queued before migration 0035 is in no family and ranks first. The claim
+counts, for each candidate, the rows of its family whose sizes are all no
+larger and not all equal. The comparison is one SQL expression over six
+positions, which the planner inlines, so a type has at most six sizes. It
+orders and never filters, so the backlog counts do not change. On 2026-11-10,
+over 15,000 queued jobs in families of 15, all eligible for one client, it
+moved the pick from 20 ms to 78 ms; for a client eligible for 1,875 of them,
+from 4 ms to 11 ms. Known limits:
 
 - A job that another campaign joins keeps the family of the campaign that
   queued it, so it ranks only that campaign's larger runs.
@@ -255,21 +331,50 @@ and ranks first. Known limits:
   runs later though no device can claim it, until the teardown of stranded
   filings removes it (`plan_creating_max_age_secs`).
 
-**One lease per client.** A client holds at most one live lease. Loss accounting and new grants use a transaction. It takes a
-lock for the client, settles the client's lapsed leases, then returns the live
-lease or leases one job. Recycling and the lost-lease row commit with the grant.
-A job with a pending record repair or enough losses to retire stays leased
-while the server resolves its record outside the transaction. The server then
-retries the claim. The
-deadline comes from the job row, and the transaction skips the jobs that other
-claims lock. The server processes two concurrent claims from one client sequentially. The
-second returns the job that the first leased. A reclaim takes the same lock, and leases
-no job while the client holds a live lease on another.
+### One lease per client
 
-The claim sets the row's lease holder to the client and its `lease_expiry` to
-now plus the lease length. The row lock makes sure that at most one claimer
-wins. When no candidate remains, the answer is `204`. The idle
-cadence after a `204` is the client's ([client-integration.md §5](client-integration.md#idle-polling-cadence)).
+A client holds at most one live lease. Each claim is one transaction:
+
+```mermaid
+flowchart TD
+    A[claim] --> L[lock the client]
+    L --> S{each lapsed lease of the client}
+    S -->|record repair pending, or losses at the limit| X[commit, settle it outside, claim again]
+    S -->|its job has a record| D[delete the job row]
+    S -->|otherwise| R[record a lost lease, return the job to the queue]
+    D --> H{a live lease left?}
+    R --> H
+    H -->|yes, vault not checked yet| V[commit, check vault access outside, claim again]
+    H -->|yes, checked| C[record a lost lease]
+    C -->|losses reach the limit| W[204, the lease lapses]
+    C -->|below the limit| B[hand the same job back]
+    H -->|no| P[pick one eligible job, skip rows other claims lock]
+    P -->|none| E[204]
+    P -->|one| G[lease it, record the last grant]
+```
+
+The lock is `pg_advisory_xact_lock` on the client id, so two concurrent claims
+of one client run one after the other, and the second gets the job the first
+leased. A reclaim takes the same lock and leases no job while the client holds
+a live lease on another. The deadline comes from the job row. After the
+commit, a grant made while a reindex of the client became pending is reverted
+and the answer is `204` ([The reindex gate](#the-reindex-gate)); a job whose
+vault resource the client may not fetch goes back and the claim picks again.
+
+The claim sets the row's lease holder to the client, its `lease_expiry` to
+now plus the lease length, and its `leased_at` to now. The row lock serializes
+competing claims for the same job. When no candidate remains, the answer is
+`204`. The idle cadence after a `204` is the client's ([client-integration.md §5](client-integration.md#idle-polling-cadence)).
+
+Why the claim runs at `READ COMMITTED` without a retry: idle devices poll one
+deadline tier of jobs, so their claims race for the same rows. At
+`REPEATABLE READ` a claim that reads a row changed after its snapshot fails
+with a serialization error even with `SKIP LOCKED`. N devices on M jobs
+conflict about N²/M times, and the store's 8 retries run out. Why no unique
+index on the lease holder: a client may claim a new job while its lapsed lease
+waits for a recycle, and an index cannot test `lease_expiry > now()`. The
+per-client lock replaced client suspension, which detected a client that held
+two live leases; the lock makes that impossible.
 
 ### Committed filings
 
@@ -285,6 +390,17 @@ The run also removes any eligibility rows it finds for a withheld job. A lease
 already held by a device remains valid until the usual lease or teardown path
 handles it.
 
+### Teardown and a late joiner
+
+A plan's teardown of a job is one transaction: it deletes the plan's
+`job_plans` marker, counts the markers left, and deletes the job row when none
+remain. A plan that joins the job inserts its marker and, in the same
+transaction, writes the job row (it bumps the revision). Both run at
+`REPEATABLE READ`, so a join the teardown did not see conflicts with its
+delete and one of the two retries. Without that write both would commit, and
+the joiner would hold a marker on a deleted job. A join that finds no job row
+reports the job gone.
+
 ### Lease naming
 
 A lease is named by four values: the job, the job's `expires_at`, the client
@@ -292,53 +408,50 @@ and the `lease_expiry`. `lease_expiry` is when this client's hold lapses.
 `expires_at` is the job's own deadline. A recycle and a lease delete change
 the row only if all four values still match, so a writer that holds a stale
 lease changes nothing. A heartbeat changes the row only if the client still
-holds the job.
+holds the job. For a session, the lease must also be live.
 
 ### Heartbeat, recycle and reclaim
 
-The client heartbeats at half the `time_window`. Each heartbeat moves the
-lease onto a new `lease_expiry`, one lease length from now. A lease's total
+The client heartbeats at half the `time_window`. Each heartbeat sets
+`lease_expiry` to the current time plus the lease length. It keeps
+`leased_at`, the start of the lease. A lease's total
 life has no cap, by design: a running benchmark may finish. Against a device
 that renews a job without reporting, an operator revokes its `perform_work` or
 unapproves it; either refuses its heartbeats, so the lease lapses.
 
-`queue-maintenance` clears a lapsed lease and keeps the job's `expires_at`, so
-the job becomes claimable again.
+A session job has a hard limit. The server returns `409` for a heartbeat if
+the time since `leased_at` exceeds `spec.max_duration`. A device
+treats `409` as the end of its lease. The lease then lapses, and the job
+retires at its first lost lease. A submission after the hard limit is accepted
+before the ordinary lease expires, so the device can report the end of the
+session. At expiry, heartbeat, reclaim, and submission fail even if maintenance
+has yet to remove the lease. A lease
+that an older build granted has no `leased_at`, and the server applies no hard
+limit to it.
 
-`reclaim` renews the lease when the caller still holds it, which also beats the
-recycler to it. Otherwise it re-acquires the available job with the claim's
-eligibility and denial checks.
+`queue-maintenance` clears a lapsed benchmark lease and keeps the job's
+`expires_at`, so the job can become claimable again. It retires a session
+at its first lost lease.
+
+`reclaim` can renew a benchmark lease the caller still holds, even after
+expiry if maintenance has yet to clear it. It can also re-acquire an available
+benchmark job with the claim's eligibility and denial checks. For a session,
+reclaim only renews a live lease within its hard limit.
 [httpapi.md §2.10](httpapi.md#210-put-plansjob_idheartbeat) and
 [§2.11](httpapi.md#211-post-plansjob_idreclaim) give what each answer means.
 
 ### Device liveness
 
-Each verified, signed device request stamps the device's `client_liveness`
-row with the database time. That time is the device's `last_seen_at` ([Devices: What a device row carries](api/devices.md#what-a-device-row-carries)
-states what a reader gets).
-
-- Every device route stamps it, even one that refuses the request.
-- The database clock sets the time, so all replicas agree.
-- A failed stamp is logged and never fails the request.
-- Age never deletes the row. `clients delete` does: the client's delete
-  cascades to its last-seen row. A stamp that arrives after deletion writes
-  nothing.
+What a reader gets as `last_seen_at` is
+[Devices: What a device row carries](api/devices.md#what-a-device-row-carries).
+The `client_liveness` stamp takes the database clock, so all replicas agree; a
+failed stamp is logged and never fails the request; a client's delete cascades
+to its row, and a stamp that arrives after it writes nothing.
 
 ### Device backlog
 
-A device's backlog is the number of queued jobs it could claim
-([Devices: What a device row carries](api/devices.md#what-a-device-row-carries)
-states the fields). The server counts it with one query for each
-request. An eligibility row counts when the claim would accept it: its job is
-not leased, the job's deadline has not passed, and the device has not denied
-the job. The device listing counts every device in one query.
-
-The device page
-([`GET /api/v1/clients/{client_id}`](api/devices/get_client.md)) also counts
-the backlog of the device by campaign. Creating plans stop holding jobs for
-this count once they reach `plan_creating_max_age_secs`, even if teardown fails.
-[Devices: What a device row carries](api/devices.md#what-a-device-row-carries)
-states which campaign holds a job and what the page counts.
+The backlog the same section describes is counted from the eligible index, one
+query per request and one for a whole device listing.
 
 ### Staged body cleanup
 
@@ -365,8 +478,9 @@ job's row, so it is never handed out again. The delete of the job's row also
 deletes its eligibility, denial and lost-lease rows. The database writes no such row for a job that it
 does not hold.
 
-A **retriable** failure keeps the job queued for other clients
-([Consequences of Failure](#consequences-of-failure)).
+A **retriable** benchmark failure keeps the job queued for other clients
+([Consequences of Failure](#consequences-of-failure)). The server records
+every session failure as final, even when the client sends `retriable: true`.
 
 A device that freezes or crashes stops heartbeating, and its lease lapses one
 `time_window` after the last heartbeat.
@@ -379,13 +493,17 @@ A failure submission carries `retriable`
 ([httpapi.md §2.7.2](httpapi.md#272-failure-variant)).
 
 *Non-retriable.* The job cannot succeed anywhere. The submission is the job's
-terminal result, and the job is torn down as above. On the database queue, an
-`attempt_timeout` or `out_of_memory` also ends each larger run of the job's
-family ([Claiming a job](#claiming-a-job)), no smaller in any size and larger
-in one, that is queued and not leased, since it would fail the same way. Before the teardown, the same request writes a
+terminal result, and the job is torn down as above. An `attempt_timeout` or
+`out_of_memory` also ends each larger run of the job's family
+([Claiming a job](#claiming-a-job)), no smaller in any size and larger in one,
+that is queued and not leased, since it would fail the same way. Before the
+teardown, the same request writes a
 synthetic `"system"` failure for each: `failure_source` `smaller_run_failed`,
 the reported `failure_code`, and the reason `not run: <benchmark> of this model
 failed with <code> in <job id>`. Then it deletes the job. A leased one runs on.
+A device can lease one of them between the read and its delete; the delete
+then misses it, the job runs, and that result becomes the job's latest run
+over the written failure.
 A failure in this step is logged at `WARN` with the job id, leaves the rest
 queued, and does not fail the submission.
 
@@ -448,9 +566,13 @@ device. A `serve`
 outage longer than a lease adds one loss to every leased job. A limit of `0`
 turns the count off.
 
-The idempotent claim feeds the same count: a client that re-polls inside its
-lease gets the job back, each hand-back counts once per lease, and once the
-job's losses reach the limit `claim` answers `204` and lets the lease lapse.
+A session job retires at its first lost lease, whatever
+`plan_lost_lease_limit` is, `0` included. The claim and `queue-maintenance`
+both apply this limit. When they settle a lost session lease, the session ends.
+
+A claim retry counts one loss per live lease. If that loss reaches the job's
+limit, the server returns `204` and lets the lease lapse. For a session job,
+the first retry reaches the limit.
 
 A device away for longer than `time_window` (a slow reboot, maintenance, a long
 outage) finds its lease already recycled, or the next claim recycles it. The queue treats the device as available again.
@@ -484,3 +606,13 @@ lapsed job as gone (`204` and `404`). `heartbeat`, and a `reclaim` that finds
 the caller still holding the lease, never fail on it, so a running benchmark
 finishes. A leased job that crosses its deadline is expired only after its lease
 lapses and it returns to the queue.
+
+## Open
+
+- Ingestion could insert a job's eligibility rows in the transaction that
+  queues it, which would remove the wait of one `queue-maintenance` interval
+  before a new job is claimable. It would need the fleet snapshot that
+  ingestion already reads for the plan status.
+- The test kit could start an embedded PostgreSQL when `TEST_DATABASE_URL` is
+  unset. The queue tests run on PostgreSQL only, so without the variable they
+  skip.

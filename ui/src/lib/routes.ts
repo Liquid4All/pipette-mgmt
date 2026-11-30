@@ -26,6 +26,8 @@ const PATTERNS = {
   clients: "/app/clients",
   client: "/app/clients/:client_id",
   "org-devices": "/app/orgs/:org/devices",
+  "session-history": "/app/sessions",
+  session: "/app/sessions/:plan_id",
   users: "/app/users",
   "user-new": "/app/users/new",
   user: "/app/users/:user_id",

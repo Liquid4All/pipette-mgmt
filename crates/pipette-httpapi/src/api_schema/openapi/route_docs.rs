@@ -368,6 +368,10 @@ const OPERATIONS: &[Doc] = &[
     doc!("list_plans", "plans/list_plans.md"),
     doc!("update_plan", "plans/update_plan.md"),
     doc!("validate_plan", "plans/validate_plan.md"),
+    doc!("list_sessions", "sessions/list_sessions.md"),
+    doc!("open_session", "sessions/open_session.md"),
+    doc!("get_session", "sessions/get_session.md"),
+    doc!("cancel_session", "sessions/cancel_session.md"),
     doc!("add_own_key", "users/add_own_key.md"),
     doc!("amend_permissions", "users/amend_permissions.md"),
     doc!("create_user", "users/create_user.md"),
@@ -403,6 +407,7 @@ const TAGS: &[Doc] = &[
     doc!("model-params", "model-params.md"),
     doc!("orgs", "orgs.md"),
     doc!("plans", "plans.md"),
+    doc!("sessions", "sessions.md"),
     doc!("users", "users.md"),
     doc!("vault", "vault.md"),
 ];
@@ -469,6 +474,11 @@ const EXAMPLES: &[Example] = &[
         "mint_preauth_key",
         "application/json",
         "users/mint_preauth_key.example.json"
+    ),
+    example!(
+        "open_session",
+        "application/json",
+        "sessions/open_session.example.json"
     ),
     example!(
         "put_org_benchmark",

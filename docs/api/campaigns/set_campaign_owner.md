@@ -57,4 +57,4 @@ the record is already in is safe to retry.
 | 200 | The campaign, and whether the hand-off changed it |
 | 400 | `owner` names an organization that does not exist, **and** the caller could otherwise have handed it there |
 | 403 | The campaign is outside the caller's scope, or the destination is |
-| 409 | The campaign's plans ran an organization's private benchmark or vault resource and the destination is outside that organization, or the campaign cannot be placed and the caller is not allowed to hand it over, as above. Or another write changed the campaign while the hand-off was checked: nothing was written; send it again |
+| 409 | The campaign's plans ran an organization's private benchmark or vault resource and the destination is outside that organization, or the campaign cannot be placed and the caller is not allowed to hand it over, as above. Or another write changed the campaign while the hand-off was checked: nothing was written; send it again. Or the route rejects a [session campaign](../campaigns.md#session-campaigns) |

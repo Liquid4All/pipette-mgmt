@@ -18,8 +18,8 @@ use pipette_core::model_params::ModelParams;
 use pipette_httpapi::state::AppState;
 use pipette_plan_types::ModelKey;
 use pipette_plan_types::{
-    AuditAction, AuditActor, AuditEvent, AuditOutcome, AuditTarget, ClientId, ClientOwner, OrgId,
-    UserPermission,
+    AuditAction, AuditActor, AuditEvent, AuditOutcome, AuditTarget, ClientId, ClientOwner, JobId,
+    OrgId, PlanId, SessionEndCause, UserPermission,
 };
 use pipette_store::{AuditFilter, ModelParamsPage, ModelParamsStore, Stores};
 use pipette_store_fs::build_local_fs_stores;
@@ -101,7 +101,10 @@ fn route_of(event: &AuditEvent) -> (&str, &str, u16) {
         | AuditAction::CatalogSetFamily { .. }
         | AuditAction::CatalogSetFamilyLogo { .. }
         | AuditAction::CatalogMoveToGlobal { .. }
-        | AuditAction::GroupPolicy { .. } => ("", "", 0),
+        | AuditAction::GroupPolicy { .. }
+        | AuditAction::SessionRequested { .. }
+        | AuditAction::SessionStarted { .. }
+        | AuditAction::SessionEnded { .. } => ("", "", 0),
     }
 }
 
@@ -653,6 +656,96 @@ async fn the_log_filters_by_outcome_actor_and_record() -> anyhow::Result<()> {
         let uri = format!("/api/v1/orgs/acme/audit?{refused}");
         let resp = signed_empty(&state, &admin, "GET", &uri).await?;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{refused}");
+    }
+    Ok(())
+}
+
+#[rstest]
+#[case::org_only(None)]
+#[case::fleet_reader(Some(UserPermission::ReadClients))]
+#[case::any_client_reader(Some(UserPermission::ReadAnyClients))]
+#[tokio::test]
+async fn org_audit_requires_fleet_read_for_session_entries(
+    #[case] fleet_read: Option<UserPermission>,
+) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let Some(sql) = seeded_queue_state(dir.path()).await? else {
+        return Ok(());
+    };
+    let state = &sql.state;
+    let org = seed_org(state, "acme").await?.org_id;
+    let permissions: Vec<_> = [UserPermission::ManageOrgs]
+        .into_iter()
+        .chain(fleet_read)
+        .collect();
+    let reader = registered_user(state, &permissions).await?;
+    set_user_org(state, &reader.1, Some(org.clone())).await?;
+    let log = state.audit_store.as_deref().context("an audit store")?;
+    let client_id = ClientId::try_new("ev1_audit_device")?;
+    let plan_id = PlanId::try_new("plan-session")?;
+    let job_id = JobId::try_new("job-session")?;
+    let actions = [
+        AuditAction::SessionRequested {
+            plan_id: plan_id.clone(),
+            job_id: job_id.clone(),
+            user_id: reader.1.clone(),
+            client_id: client_id.clone(),
+            max_duration: 60_u64.try_into()?,
+        },
+        AuditAction::SessionStarted {
+            plan_id: plan_id.clone(),
+            job_id: job_id.clone(),
+            leased_at: jiff::Timestamp::now(),
+        },
+        AuditAction::SessionEnded {
+            plan_id,
+            job_id,
+            cause: SessionEndCause::Exited,
+            duration_secs: Some(1),
+        },
+        AuditAction::Http {
+            method: "POST".into(),
+            route: "/plans/claim".into(),
+            path: "/plans/claim".into(),
+            status: 200,
+        },
+    ];
+    for action in actions {
+        let actor = AuditActor::Client {
+            client_id: client_id.clone(),
+        };
+        let mut event = pipette_core::audit::new_event(actor, action, AuditOutcome::Succeeded);
+        event.org_ids.insert(org.clone());
+        log.append(&event).await?;
+    }
+
+    // A rollback can leave the original bodies without their action tags.
+    for untagged in [false, true] {
+        if untagged {
+            sql.execute_sql(
+                "UPDATE audit_events SET action_type = NULL WHERE session_job_id IS NOT NULL",
+            )
+            .await?;
+        }
+        let uri = "/api/v1/orgs/acme/audit";
+        let target = format!("{uri}?target={client_id}&limit=1");
+        let page = body_json(signed_empty(state, &reader, "GET", &target).await?).await?;
+        assert_eq!(page["items"][0]["action"]["type"], "http", "{page}");
+        assert_eq!(
+            page["next_cursor"].is_string(),
+            fleet_read.is_some(),
+            "{page}"
+        );
+
+        let page = body_json(signed_empty(state, &reader, "GET", uri).await?).await?;
+        let count = page["items"]
+            .as_array()
+            .context("items")?
+            .iter()
+            .filter_map(|event| event["action"]["type"].as_str())
+            .filter(|kind| pipette_store::SESSION_ACTIONS.contains(kind))
+            .count();
+        assert_eq!(count, if fleet_read.is_some() { 3 } else { 0 }, "{page}");
     }
     Ok(())
 }

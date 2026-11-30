@@ -80,6 +80,9 @@ pub fn app_responses(generator: &mut SchemaGenerator) {
     generator.subschema_for::<crate::CatalogImportRuns>();
     generator.subschema_for::<crate::ModelParams>();
     generator.subschema_for::<crate::Changed<crate::ModelParams>>();
+    generator.subschema_for::<crate::SessionFiled>();
+    generator.subschema_for::<crate::SessionView>();
+    generator.subschema_for::<crate::ListPage<crate::SessionHistoryRow>>();
 }
 
 /// Every body the app sends, into a deserialize-side `generator`: a field with
@@ -98,6 +101,7 @@ pub fn app_requests(generator: &mut SchemaGenerator) {
     generator.subschema_for::<crate::RegisterClerkUserKeyRequest>();
     generator.subschema_for::<crate::SetClientOwnerRequest>();
     generator.subschema_for::<UploadVaultResourcesRequest>();
+    generator.subschema_for::<crate::OpenSessionRequest>();
     generator.subschema_for::<crate::AmendClientPermissionsRequest>();
     generator.subschema_for::<crate::UpdateClientRequest>();
     generator.subschema_for::<crate::MintClientPreauthRequest>();

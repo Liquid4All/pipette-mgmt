@@ -170,6 +170,18 @@ export function actionShown(event: Pick<AuditEvent, "action" | "outcome" | "summ
                + `marked ${action.marked_job_count} failed`,
              title: action.group_id, status: null };
   }
+  if (action.type === "session_requested") {
+    return { text: `Requested a session on ${action.client_id}, at most ${action.max_duration} s`,
+             title: `${action.plan_id}: ${action.user_id}`, status: null };
+  }
+  if (action.type === "session_started") {
+    return { text: `Started session ${action.plan_id}`, title: `leased at ${action.leased_at}`, status: null };
+  }
+  if (action.type === "session_ended") {
+    const duration = action.duration_secs == null ? "" : ` after ${action.duration_secs} s`;
+    return { text: `Ended session ${action.plan_id}: ${action.cause.replace("_", " ")}${duration}`,
+             title: action.job_id, status: null };
+  }
   if (action.type === "catalog_merge") {
     return { text: `Merged catalog entry ${action.old_name} into ${action.into_name}`,
              title: `${action.scope}: ${action.old_name} → ${action.into_name}`

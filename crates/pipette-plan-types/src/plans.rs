@@ -307,7 +307,8 @@ pub enum WarningKind {
     Fleet,
     /// The jobs name a model with no entry in the model parameter table.
     UncataloguedModel,
-    /// A kind this build does not know, as written.
+    /// A kind this build does not know, as written. [`Warning::at`] withholds
+    /// its message like a `Fleet` one.
     #[serde(untagged)]
     Unknown(String),
 }

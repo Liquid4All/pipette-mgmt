@@ -559,7 +559,10 @@ mod tests {
                 | AuditAction::CatalogSetFamily { .. }
                 | AuditAction::CatalogSetFamilyLogo { .. }
                 | AuditAction::CatalogMoveToGlobal { .. }
-                | AuditAction::GroupPolicy { .. } => (event.outcome, 0),
+                | AuditAction::GroupPolicy { .. }
+                | AuditAction::SessionRequested { .. }
+                | AuditAction::SessionStarted { .. }
+                | AuditAction::SessionEnded { .. } => (event.outcome, 0),
             })
             .collect();
         assert_eq!(written, Vec::from_iter(expected));

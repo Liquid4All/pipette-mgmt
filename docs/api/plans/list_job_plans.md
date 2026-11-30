@@ -44,6 +44,4 @@ cancel markers do not list.
 | Status | When |
 |--------|------|
 | 200 | The plans in the caller's scope that asked for the job, and the job's body |
-| 401 | Missing or invalid auth headers, or an `X-Client-Id` that is not a `user_…` |
-| 403 | Caller holds neither `read_plans` nor `read_any_plans` |
 | 404 | No readable linked plan can be confirmed in the caller's scope, including when the only linked manifests cannot be read. The message is `no readable plan holds this job` |

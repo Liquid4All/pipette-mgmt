@@ -84,7 +84,6 @@ the benchmark catalog or the vault answers `500`, its message redacted.
 |--------|------|
 | 200 | The verdict, whatever the check found |
 | 400 | The body is not valid UTF-8 |
-| 401 | Missing or invalid auth headers |
 | 403 | `X-Client-Id` names a device, the user is pending or disabled, or the user holds no `submit_plans`. Before the body is read |
 | 413 | The body is over `plan_body_limit_bytes`. The body is never parsed |
 | 415 | The `Content-Type` is not `application/toml` |

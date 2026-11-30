@@ -381,6 +381,7 @@ async fn test_a_dry_run_resolves_for_the_campaign_owner() -> anyhow::Result<()> 
         state_note: None,
         created_at: now,
         updated_at: now,
+        session_of: None,
     };
     state.campaign_store.put_campaign(&campaign).await?;
 

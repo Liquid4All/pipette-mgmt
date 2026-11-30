@@ -29,4 +29,4 @@ call when one is in another group. Answers `204` with no body.
 | 400 | `group_id` is not a group id; the body is not JSON, names another field, or carries a malformed or empty `campaign_ids` |
 | 403 | The caller may not file into the group owner's campaigns, or into one of the campaigns; or a policy of the group other than `model_params`, `smaller_failed` and `vault_resource` is on and the caller lacks a re-run's grant, which the answer names |
 | 404 | No such group or campaign |
-| 409 | A campaign the caller files into has another owner than the group, or a campaign is in another group; the message names it |
+| 409 | A campaign the caller files into has another owner than the group, or a campaign is in another group; the message names it. Or the route rejects a [session campaign](../campaigns.md#session-campaigns) and leaves the group unchanged |

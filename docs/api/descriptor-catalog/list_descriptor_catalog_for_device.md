@@ -96,5 +96,4 @@ Hidden and tombstoned entries are absent from both lists and counts.
 | Status | When |
 |--------|------|
 | 200 | The whole short list and withheld report |
-| 403 | The caller lacks `read_clients` |
 | 404 | The device is unknown |

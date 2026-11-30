@@ -1,6 +1,6 @@
 //! A benchmark's corpus as only the server handles it: the upstream pin, the
 //! artifact it is packed into, and the probe verdict that gates serving
-//! (`docs/design/vl-spec-decode-dataset-delivery.md`).
+//! (`docs/dataset-delivery.md`).
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};

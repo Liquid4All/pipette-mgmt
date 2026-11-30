@@ -160,6 +160,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_localfs_rejects_session_filing() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        pipette_store_testkit::assert_session_filing_requires_postgres(&LocalFsCampaignStore::new(
+            dir.path(),
+        ))
+        .await
+    }
+
+    #[tokio::test]
     async fn test_localfs_campaign_replace_is_conditional() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         pipette_store_testkit::assert_campaign_replace_is_conditional(&LocalFsCampaignStore::new(

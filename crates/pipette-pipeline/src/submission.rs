@@ -492,12 +492,11 @@ fn required<T>(value: Option<T>, field: &'static str) -> Result<T, ValidationErr
 }
 
 pub(crate) fn session_duration_seconds(value: Option<u64>) -> Result<u64, ValidationError> {
-    // The warehouse stores this metric as Float32. Every integer through
-    // this bound is exact.
-    const MAX_SECONDS: u64 = 1 << f32::MANTISSA_DIGITS;
     let seconds = required(value, "session_duration")?;
-    if seconds > MAX_SECONDS {
-        return Err(ValidationError::SessionDurationTooLong { max: MAX_SECONDS });
+    if seconds > benchmark::MAX_SESSION_DURATION_SECS {
+        return Err(ValidationError::SessionDurationTooLong {
+            max: benchmark::MAX_SESSION_DURATION_SECS,
+        });
     }
     Ok(seconds)
 }

@@ -9,11 +9,11 @@ drafter, `k = 8`, over MMSpec `test`).
 
 ## 1. One run, one row
 
-A run decodes one corpus with one model and submits one row; its mode, and what
-that mode requires of the row, are in
-[benchmarks.md §2.8.3](../benchmarks.md#283-execution) and
-[§2.8.4](../benchmarks.md#284-submission-fields). What a drafter buys is two
-rows over the same corpus, one in each mode, compared as in §2.
+Both modes in one row would file the baseline under the speculative model's
+identity, measure it again for every drafter over the same target, make a
+merged-gguf baseline look like a regular model's, and put the comparison
+inside the client. What one job would give for free, both arms back to back in
+one thermal state, is left to the per-sample readiness gate.
 
 ## 2. Analysis outside the server
 
@@ -47,10 +47,10 @@ drafter:
 
 Which model plays **B** for a given **S** is the analyst's choice and has to be
 supplied: a regular model, or the same spec-decoding artifact run with
-`speculative_enabled = false`. Nothing in a row names it
-([design/vl-spec-decode.md § Open](../design/vl-spec-decode.md#open)), so the
-join has to be told (`model_pairs` below). No speedup or identity lands in the
-warehouse, so two consumers can pair differently.
+`speculative_enabled = false`. Nothing in a row names it ([§4](#4-open)), so
+the join has to be told (`model_pairs` below). No speedup or identity lands in
+the warehouse: a stored speedup would fix one choice of baseline at write time,
+and two consumers can pair differently.
 
 ### The four comparisons
 
@@ -95,8 +95,9 @@ request_throughput = N × turns            / e2e_ms_sum × 1000   requests/sec
 ```
 
 with `e2e_ms_sum = e2e_ms × turns` and `generated_tokens` recovered as above.
-At `N = 1` this is the reference harness's tok/s (`537` vs `258` on the H100
-run). It is the steady-state figure: a wall clock over the same run comes out a
+At `N = 1` this is the reference harness's tok/s (`537` with speculation vs
+`258` without, on an H100, recorded 2026-09-19 for the model and drafter
+above). It is the steady-state figure: a wall clock over the same run comes out a
 few percent longer, because the last samples finish with slots draining and
 the client's own gaps are in it. That gap is transport and corpus shape, not
 the host, which is why no wall clock is on the wire; compare against a
@@ -144,4 +145,18 @@ WHERE s.spec AND NOT b.spec;
   `DSpark markov head enabled` and `block=… taps=[…]` confirm the drafter
   loaded. An accept length near 1.0 usually means it did not.
 - tok/s scales with memory bandwidth. Reference: about 140 tok/s with
-  speculation on and 62 off, on an M4 Max.
+  speculation on and 62 off, on an M4 Max with the model, drafter and `k`
+  above (recorded 2026-09-17).
+
+## 4. Open
+
+- **The model pairing.** Nothing in a row names the regular model a
+  spec-decoding model should be compared with. A plan that names the pair, or a
+  base-model field on the speculative model, would move it onto the wire.
+- **Matched conditions.** The two rows of a pair are separate jobs, possibly
+  days apart. The readiness gate holds each to a ready host; nothing checks
+  that the two host states matched (the reference harness's prefill canary has
+  no equivalent here).
+- **Where identity broke.** The output digest says whether a subset matched,
+  not how many turns diverged or which. The per-turn hashes that answer that
+  stay in each device's local record and are never uploaded.

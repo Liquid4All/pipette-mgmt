@@ -1,18 +1,7 @@
 # `PATCH /api/v1/plans/{plan_id}`
 
 Change the note of a plan. The note is the only field of a plan that a client
-can change after filing. The body is `UpdatePlanRequest`. The `note`
-field follows these rules:
-
-- `note` is the new note.
-- The server trims the note.
-- The note has at most 4096 characters.
-- The note contains no NUL character.
-- A blank value clears the note.
-- An absent or `null` value leaves the note unchanged.
-
-The server writes the `change` of a revision (`RevisionChange`). The value does
-not change. The database keeps the note and the change.
+can change after filing.
 
 The caller must hold `submit_plans`, and one of these conditions must be true:
 
@@ -40,5 +29,4 @@ read, so a retried request replaces a note that another caller wrote after it.
 |--------|------|
 | 200 | The plan, and whether its note changed |
 | 400 | `plan_id` is malformed, the body carries an unknown field, the trimmed note is over 4096 characters, or the note contains a NUL character |
-| 401 | Missing or invalid auth headers, or an `X-Client-Id` that is not a `user_…` |
 | 403 | The caller lacks `submit_plans`, or reads the plan but may not change its note |

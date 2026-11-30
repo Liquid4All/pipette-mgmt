@@ -50,4 +50,4 @@ again.
 | 200 | The campaign, and whether the write changed it |
 | 400 | `campaign_id` is not a campaign id; the body is not JSON, names another field, or carries an empty or overlong `name` or an unknown `state`, `locked` without a `state_note`, or a `state_note` without `locked`; or `labels` breaks a tag rule (the message names the key where there is one) |
 | 403 | The caller may not administer the record ([who may do what](../campaigns.md#who-may-do-what)) |
-| 409 | Another write changed the campaign while this edit was made: nothing was written; send it again. Or the body archives a locked campaign |
+| 409 | Another write changed the campaign while this edit was made: nothing was written; send it again. Or the body archives a locked campaign. Or the route rejects a [session campaign](../campaigns.md#session-campaigns) |

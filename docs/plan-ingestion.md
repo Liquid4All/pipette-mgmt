@@ -39,13 +39,14 @@ contains a scheduling **envelope** that the server owns. The envelope wraps a
 | `spec` | — | the run specification, **stored and forwarded untouched** |
 | `spec.benchmark` | spec | resolved against the benchmark catalog: fills the claim response's `benchmark_id`, and attributes synthetic failure records |
 | `spec.model`, `spec.runtime` | spec | **presence checked** at ingestion; their contents are read only to derive an opaque `model_descriptor` / `runtime_descriptor` for a synthetic failure record, `spec.model` is parsed in full to check coverage in the model parameter table, and a spec this build parses must pair a runtime with a model it loads (§6.2) |
-| `spec.model_flags`, `spec.runtime_flags`, `spec.benchmark_flags` | spec | copied, canonicalized, into the `requested_*_flags` columns of the run's warehouse rows ([storage.md §5](storage.md#requested_model_flags--requested_runtime_flags--requested_benchmark_flags)). `spec.runtime_flags` is also checked against the runtime and model, on an eval benchmark against the catalog entry's context bound and output cap, and on a decision benchmark as a decision cell's, with `parallel` set (§6.2), and scoring reads `spec.model_flags`' `enable_thinking` back from that column and forwards it to the scoring service ([scoring-service.md](scoring-service.md#post-score)). A revision's carry reads `spec.benchmark_flags`' `attempt_timeout_seconds`, and reads a `benchmark_flags` object that holds only its three type keys as `null`, to match a cell whose limit changed with its finished run (§7); nothing else in them is interpreted |
+| `spec.model_flags`, `spec.runtime_flags`, `spec.benchmark_flags` | spec | copied, canonicalized, into the `requested_*_flags` columns of the run's warehouse rows ([warehouse.md §1](warehouse.md#requested_model_flags--requested_runtime_flags--requested_benchmark_flags)). `spec.runtime_flags` is also checked against the runtime and model, on an eval benchmark against the catalog entry's context bound and output cap, and on a decision benchmark as a decision cell's, with `parallel` set (§6.2), and scoring reads `spec.model_flags`' `enable_thinking` back from that column and forwards it to the scoring service ([scoring-service.md](scoring-service.md#post-score)). A revision's carry reads `spec.benchmark_flags`' `attempt_timeout_seconds`, and reads a `benchmark_flags` object that holds only its three type keys as `null`, to match a cell whose limit changed with its finished run (§7); nothing else in them is interpreted |
+| `spec.max_duration` | spec | on a session job, the hard limit in seconds. Ingestion requires an integer from 1 to 16,777,216. The queue uses it to identify a session job ([benchmarks.md §2.15](benchmarks.md#215-session)) |
 | `time_window` | response only | the lease increment, written by the claim handler; never stored, and ignored if a job body carries it |
 
-Ingestion reads each of these keys as an opaque value. It resolves
-`spec.benchmark` against its catalog, and checks that a spec it can parse
-pairs a runtime with a model it loads. Every other row above is a presence check or a verbatim copy. A spec it
-cannot parse, and anything else inside `spec` (whatever future fields appear),
+Ingestion resolves `spec.benchmark` against its catalog and checks
+`spec.max_duration` for session jobs. For a run spec it can parse, ingestion
+also checks that the runtime can load the model and validates flags as described
+above. Other values inside `spec`, including future fields,
 passes through ingestion and the queue untouched. So a new spec field needs a
 change to the planner, which writes it, and to the device clients, which read it.
 Ingestion and the queue need no change (see §7 on schema revisions). This is
@@ -227,7 +228,7 @@ server *normalizes* each populated field into a reserved-namespace flag in
 [Reserved capability namespaces](#reserved-capability-namespaces)) and unions
 the result with the flags the client reports directly. The client's tags join
 as `tag:<tag>` flags, assigned by an operator
-([authentication.md §7](authentication.md#7-client-tags)). One set-containment
+([Device administration: Client tags](api/devices.md#client-tags)). One set-containment
 check then drives all matching.
 
 The server owns the reserved namespaces and `tag:`, so a client that reports
@@ -519,6 +520,10 @@ Rejections:
   that the refusal discloses nothing about another organization's catalog. An
   id two organizations hold is refused for everyone because the passes that
   settle the job could not tell which definition it ran.
+- A session job ([benchmarks.md §2.15](benchmarks.md#215-session)) with a
+  `clients` count other than one, or without a whole `spec.max_duration`
+  from 1 to 16,777,216. A session job has no `spec.model` and no `spec.runtime`,
+  so the next check does not apply to it.
 - `spec.model` or `spec.runtime` absent. A **presence check only**: the server
   does not validate their contents and could not (partners define their own model
   formats and runtimes). Together with `benchmark` they are the three fields a run
@@ -612,72 +617,10 @@ Rejections:
 
 #### Catalog names
 
-A `runtimes` array can contain a catalog name in place of a runtime table:
-`runtimes = ["global/llamacpp-example::macos-arm64"]`. Bare names and
-organization-qualified names such as `acme/example-build` are also accepted.
-The server resolves the names before the planner expands the document. It also
-resolves them before it rewrites the gated models. It searches the campaign
-owner's organization, then the global catalog. Validation outside a campaign
-uses the filer's organization. Administrative catalog permissions do not
-broaden this scope.
-
-A catalog entry holds one descriptor, a member, for each flavor. An offer rule
-tells which devices the catalog offers a member to. A bare name selects the
-first member whose offer rule covers two things: the `requires` of the variant,
-and the effective flags of each client that the variant lists. A client in
-`exclude_clients` does not count.
-
-A runtime that the iOS app builds in (`llamacpp_ios_pipette`,
-`mlx_ios_pipette`, `onnx_genai_ios_pipette`) also needs its build flag,
-`runtime:descriptor:<digest>`. Each listed client must report the flag. A
-variant with `requires` must include the flag in `requires`. The refusal names
-the flag to add.
-
-The offer check does not read `excludes` or `not_all_of`. If those clauses
-narrow the devices, select a member with `::flavor`. An explicit `::flavor`
-selects that member and does not check its offer rule. Both forms leave the
-client eligibility of the variant unchanged.
-
-The server refuses the filing with `400` for a name that is one of these:
-
-- unknown
-- tombstoned
-- unavailable
-- not offered to every device that the variant admits
-
-Validation reports the first such error. A hidden entry is out of
-the catalog listings, but its name still resolves; the plan gets a warning. A
-server without a descriptor catalog requires runtime and model tables.
-
-A `models` array can contain a model selector in place of a model table:
-`models = ["Example-1::gguf::q4_0"]`. The selector is complete: the name, the
-format and the quantization. Ingestion never selects a quantization, because
-the quantization changes the measurement. The selector resolves in the same
-scope as a runtime name. Use `global/Example-1::gguf::q4_0` to select the global
-entry when the organization has an entry with the same name. A model selector
-has no offer check.
-
-The server refuses the filing with `400` for a model selector that is one of
-these:
-
-- a bare name, or a name with only a format; the refusal lists the members
-- unknown, which includes a name or a quantization label from before a rename
-- tombstoned
-- a member with a vault resource that the filer cannot read
-- a runtime name
-- a member with no compatible runtime in its variant; the refusal gives the
-  selector
-
-The server also refuses a model selector in `runtimes`. The planner pairs each
-model with each runtime that can load it. A selector
-does not change this pairing.
-
-The server replaces each name with its descriptor and adds a comment, for
-example `# catalog name at filing: global/llamacpp-example::macos-arm64`, or
-`# catalog name at filing: global/Example-1::gguf::q4_0` for a model.
-Other text stays byte for byte. Later revisions use the stored descriptors and
-do not resolve the names again. Name comments survive gated-model rewrites. A
-variant edit rewrites the whole document and can remove existing comments.
+Catalog names in `runtimes` and model selectors in `models` resolve before the
+planner expands the document and before the gated-model rewrite, by the rules
+in [Campaigns: Catalog names](api/campaigns.md#catalog-names). The stored
+document holds the descriptors, so a revision never resolves a name again.
 
 #### The import of a gated model
 
@@ -700,7 +643,7 @@ reuse, the stored document, the progress stream and the statuses. The steps:
 - It replaces the model with the vault arm of the same type, naming the
   campaign's owner in `principal_id` and holding no token. Only the owner's
   devices can fetch the result
-  ([design/vault-resources.md](design/vault-resources.md)), and the vault
+  ([vault.md](vault.md)), and the vault
   check of the rewritten bodies (above) runs under the filer's reach.
 
 The token exists only in request memory while the import runs. No token reaches
@@ -734,7 +677,7 @@ is a warning:
   plan readable. The groups are derived from the jobs; the server has no
   notion of the plan's variants.
 - A group of jobs names a model with **no entry in the model parameter
-  table** ([storage.md §5](storage.md#model-parameter-table)). Such a job runs
+  table** ([warehouse.md §1](warehouse.md#model-parameter-table)). Such a job runs
   normally; its rows lose the `model_params_*` columns until an operator adds
   the entry and runs `fix-model-param`. So this is a gap to close rather than a
   reason to refuse work. `--strict-models` turns it into a rejection for a
@@ -1109,7 +1052,7 @@ membership marker. In its place, a copy of the named job's submission record
 goes to `submissions/incoming/`, under the fresh `job_id`, submitted now and
 naming that job in `rescored_from`. The copy keeps the
 time of the device run in `run_submitted_at`
-([storage.md](storage.md#run_submitted_at)). The
+([warehouse.md](warehouse.md#run_submitted_at)). The
 scorer takes the copy as it takes any submission. The job counts
 `finished` from that write, and the fleet match skips it as it skips a carried
 finished job. It reads no index and publishes no key: no plan can join a job
@@ -1373,9 +1316,11 @@ ingestion stages first and promotes second, gated by the manifest status:
    ([`GET /api/v1/jobs/{job_id}/plans`](api/plans/list_job_plans.md)).
 4. **Settle.** Write the manifest status: `active` if at least one job matches a
    working client, else `pending_clients`, by the same check that produced the
-   §6.2 warnings.
+   §6.2 warnings. Session filing commits this status and the campaign head in
+   one PostgreSQL transaction. Queue maintenance can index the session after
+   that transaction commits.
 5. **Report.** The CLI prints the ingest report as JSON on stdout, with the
-   per-input `merges` (§11, [cli.md](cli.md)); the HTTP routes answer a
+   per-input `merges` ([cli.md](cli.md#pipette-mgmt-campaigns-createingestvariantsrevisererunrevertlistshowrenameownerdelete)); the HTTP routes answer a
    narrower form ([Campaigns: Response `201 Created`](api/campaigns.md#response-201-created)).
 
 If ingestion fails partway, promoted jobs stay in the job queue. Queue maintenance
@@ -1546,9 +1491,10 @@ plan already terminal, or its manifest gone on a fresh read. Until the latch,
 `queue-maintenance` retires a job without a client result in four cases
 ([queue.md](queue.md#consequences-of-failure)), and writes a terminal synthetic
 failure for each, so the outcome is recorded. Ingestion writes one more, for
-the job a mark mints and never queues (§7). A device's final `attempt_timeout`
-or `out_of_memory` writes one for each larger run of its job's family still
-queued ([queue.md](queue.md#client-reported-failure)).
+the job a mark mints and never queues (§7). `POST /benchmarks` writes one more
+kind: a device's final `attempt_timeout` or `out_of_memory` fails each larger
+run of its job's family still queued
+([queue.md](queue.md#client-reported-failure)).
 [Plans: Failures no client sent](api/plans.md#failures-no-client-sent) lists
 the cases, the `failure_source` and `failed_reason` a reader gets, and why a
 synthetic row's descriptors must not be joined on. The record takes `job_id`
@@ -1556,7 +1502,7 @@ from the envelope and `benchmark_id` from `spec.benchmark`, and it resolves
 `benchmark_type` from the benchmark catalog. §6.2's catalog check guarantees
 that resolution succeeds. The scorer copies `failure_source` to the warehouse
 column of the same name, the discriminant a query groups on
-([storage.md §5](storage.md#failure-rows)).
+([warehouse.md §1](warehouse.md#failure-rows)).
 
 **Cancellation teardown writes no record.** An operator cancels a plan to stop
 work that should not run (a badly targeted plan can expand into very many jobs,
@@ -1565,7 +1511,7 @@ They are deleted, and the plan's snapshot counts them `cancelled`.
 
 **The descriptors.** `model_descriptor` and `runtime_descriptor` are canonicalized
 as for any client-submitted descriptor
-([storage.md §5](storage.md#model_descriptor--runtime_descriptor)). The
+([warehouse.md §1](warehouse.md#model_descriptor--runtime_descriptor)). The
 `auth_token` is **dropped** rather than replaced with a redaction marker so that
 it matches how a client spells the same model, which omits the key. They still
 differ from a client's: the server canonicalizes the *raw JSON* of
@@ -1643,23 +1589,3 @@ abandoned inside the merge window). Every arm waits for
 `plan_creating_max_age_secs`, because a mid-flight ingest's keys are young and
 name a job, or a manifest, that is not there yet. Without the live-job arm, an
 abandoned marker would pin a `never`-expiry shared job in the queue for good.
-
-## 11. Interfaces
-
-The plan commands are in [cli.md](cli.md), and the HTTP routes with their
-permissions and projections in [Campaigns: Filing a plan document](api/campaigns.md#filing-a-plan-document)
-and [Plans](api/plans.md).
-
-**Per-input merge detail is CLI-only.** `campaigns ingest` prints the ingest
-report with `merges`, which names each input that merged and the source of its
-job:
-
-- `within_plan`: a job of this plan.
-- `across_plans`: a job of an earlier plan.
-- `carried`: a job of the plan that the campaign revision replaced.
-- `satisfied`: an earlier finished run that answers the cell.
-
-The command runs on the server host with access to the whole queue. Naming a merged input over HTTP would tell a
-submitter which of their cells another tenant already queued, so the HTTP report
-gives `merged_job_count` only. That is a narrower shape, not a redaction: the
-`job_ids` map still carries each shared `job_id`, whose UUIDv7 prefix dates it.

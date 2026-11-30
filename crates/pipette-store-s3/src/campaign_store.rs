@@ -113,6 +113,12 @@ mod tests {
         pipette_store_testkit::assert_campaign_store_roundtrip(&store).await
     }
 
+    #[tokio::test]
+    async fn campaign_store_rejects_session_filing() -> anyhow::Result<()> {
+        let (_, store) = campaign_store();
+        pipette_store_testkit::assert_session_filing_requires_postgres(&store).await
+    }
+
     /// Pins the object key, for the reason the local_fs path test gives.
     #[tokio::test]
     async fn campaign_keys_are_pinned() -> anyhow::Result<()> {

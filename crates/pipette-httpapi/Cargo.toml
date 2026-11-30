@@ -31,6 +31,10 @@ name = "clerk_log"
 path = "tests/clerk_log.rs"
 
 [[test]]
+name = "session_log"
+path = "tests/session_log.rs"
+
+[[test]]
 name = "client_registration"
 path = "tests/client_registration.rs"
 

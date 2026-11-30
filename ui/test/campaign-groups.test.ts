@@ -73,7 +73,7 @@ describe("the group pages' tabs", () => {
 
   test("a group's page sits under its owner's Groups tab, which the listing of every campaign has none of", () => {
     const crumb = (owner: PrincipalOwner) =>
-      groupsCrumb(ownerBranch(owner, [{ org_id: "org_acme", slug: "acme" }], CAMPAIGN_PAGES));
+      groupsCrumb(ownerBranch(owner, [{ org_id: "org_acme", slug: "acme" }], CAMPAIGN_PAGES, true));
     expect(crumb(acme)).toEqual({ label: "Groups", href: "/app/orgs/acme/campaigns/groups" });
     expect(crumb(rival)).toBeNull();
   });

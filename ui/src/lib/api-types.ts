@@ -542,7 +542,7 @@ export type TrtEdgellm1 =
  * This interface was referenced by `ApiSchema`'s JSON-Schema
  * via the `definition` "ClientPermission".
  */
-export type ClientPermission = "submit_results" | "perform_work";
+export type ClientPermission = "submit_results" | "perform_work" | "host_sessions";
 /**
  * This interface was referenced by `ApiSchema`'s JSON-Schema
  * via the `definition` "UserPermission".
@@ -563,7 +563,10 @@ export type UserPermission =
   | "manage_clients"
   | "manage_any_clients"
   | "edit_catalog"
-  | "edit_any_catalog";
+  | "edit_any_catalog"
+  | "open_sessions"
+  | "open_any_sessions"
+  | "cancel_any_sessions";
 /**
  * This interface was referenced by `ApiSchema`'s JSON-Schema
  * via the `definition` "Answered".
@@ -660,6 +663,27 @@ export type AuditAction =
       marked_job_count: number;
       rerun_job_count: number;
       type: "group_policy";
+    }
+  | {
+      client_id: string;
+      job_id: string;
+      max_duration: number;
+      plan_id: string;
+      type: "session_requested";
+      user_id: string;
+    }
+  | {
+      job_id: string;
+      leased_at: string;
+      plan_id: string;
+      type: "session_started";
+    }
+  | {
+      cause: SessionEndCause;
+      duration_secs?: number | null;
+      job_id: string;
+      plan_id: string;
+      type: "session_ended";
     };
 /**
  * This interface was referenced by `ApiSchema`'s JSON-Schema
@@ -667,6 +691,11 @@ export type AuditAction =
  */
 export type PolicyKind =
   "swap" | "spread" | "failed" | "ttft_over_e2e" | "model_params" | "smaller_failed" | "vault_resource";
+/**
+ * This interface was referenced by `ApiSchema`'s JSON-Schema
+ * via the `definition` "SessionEndCause".
+ */
+export type SessionEndCause = "exited" | "hard_limit" | "cancelled" | "lease_lost" | "failed" | "expired";
 /**
  * This interface was referenced by `ApiSchema`'s JSON-Schema
  * via the `definition` "AuditActor".
@@ -742,6 +771,7 @@ export type BenchmarkFlags =
       benchmark_type: "prefill_throughput";
       model_type: "gguf_text";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "llamacpp_cli_stock_tools";
     }
   | {
@@ -749,6 +779,7 @@ export type BenchmarkFlags =
       benchmark_type: "decode_throughput";
       model_type: "gguf_text";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "llamacpp_cli_stock_tools";
     }
   | {
@@ -757,6 +788,7 @@ export type BenchmarkFlags =
       http_timeout_seconds?: number | null;
       model_type: "gguf_text";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "llamacpp_cli_stock_tools";
     }
   | {
@@ -771,6 +803,7 @@ export type BenchmarkFlags =
       http_timeout_seconds?: number | null;
       model_type: "gguf_vision";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "llamacpp_cli_stock_tools";
     }
   | {
@@ -779,6 +812,7 @@ export type BenchmarkFlags =
       http_timeout_seconds?: number | null;
       model_type: "gguf_vision";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "llamacpp_cli_stock_tools";
     }
   | {
@@ -866,6 +900,7 @@ export type BenchmarkFlags =
       benchmark_type: "prefill_throughput";
       model_type: "mlx";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "mlx_macos_pipette";
     }
   | {
@@ -873,6 +908,7 @@ export type BenchmarkFlags =
       benchmark_type: "decode_throughput";
       model_type: "mlx";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "mlx_macos_pipette";
     }
   | {
@@ -880,6 +916,7 @@ export type BenchmarkFlags =
       benchmark_type: "end_to_end_latency";
       model_type: "mlx";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "mlx_macos_pipette";
     }
   | {
@@ -894,6 +931,7 @@ export type BenchmarkFlags =
       http_timeout_seconds?: number | null;
       model_type: "mlx";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "mlx_macos_pipette";
     }
   | {
@@ -917,6 +955,7 @@ export type BenchmarkFlags =
       benchmark_type: "prefill_throughput";
       model_type: "gguf_text";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "llamacpp_ios_pipette";
     }
   | {
@@ -936,6 +975,7 @@ export type BenchmarkFlags =
       benchmark_type: "decode_throughput";
       model_type: "gguf_text";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "llamacpp_ios_pipette";
     }
   | {
@@ -943,6 +983,7 @@ export type BenchmarkFlags =
       benchmark_type: "end_to_end_latency";
       model_type: "gguf_text";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "llamacpp_ios_pipette";
     }
   | {
@@ -950,6 +991,7 @@ export type BenchmarkFlags =
       benchmark_type: "vl_throughput";
       model_type: "gguf_vision";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "llamacpp_ios_pipette";
     }
   | {
@@ -957,6 +999,7 @@ export type BenchmarkFlags =
       benchmark_type: "asr_throughput";
       model_type: "gguf_vision";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "llamacpp_ios_pipette";
     }
   | {
@@ -964,6 +1007,7 @@ export type BenchmarkFlags =
       benchmark_type: "prefill_throughput";
       model_type: "mlx";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "mlx_ios_pipette";
     }
   | {
@@ -971,6 +1015,7 @@ export type BenchmarkFlags =
       benchmark_type: "decode_throughput";
       model_type: "mlx";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "mlx_ios_pipette";
     }
   | {
@@ -978,6 +1023,7 @@ export type BenchmarkFlags =
       benchmark_type: "end_to_end_latency";
       model_type: "mlx";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "mlx_ios_pipette";
     }
   | {
@@ -985,6 +1031,7 @@ export type BenchmarkFlags =
       benchmark_type: "prefill_throughput";
       model_type: "gguf_text";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "llamacpp_apk_pipette";
     }
   | {
@@ -992,6 +1039,7 @@ export type BenchmarkFlags =
       benchmark_type: "decode_throughput";
       model_type: "gguf_text";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "llamacpp_apk_pipette";
     }
   | {
@@ -999,6 +1047,7 @@ export type BenchmarkFlags =
       benchmark_type: "end_to_end_latency";
       model_type: "gguf_text";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "llamacpp_apk_pipette";
     }
   | {
@@ -1006,6 +1055,7 @@ export type BenchmarkFlags =
       benchmark_type: "vl_throughput";
       model_type: "gguf_vision";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "llamacpp_apk_pipette";
     }
   | {
@@ -1014,6 +1064,7 @@ export type BenchmarkFlags =
       http_timeout_seconds?: number | null;
       model_type: "torch";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "docker_vllm";
     }
   | {
@@ -1022,6 +1073,7 @@ export type BenchmarkFlags =
       http_timeout_seconds?: number | null;
       model_type: "torch";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "docker_vllm";
     }
   | {
@@ -1030,6 +1082,7 @@ export type BenchmarkFlags =
       http_timeout_seconds?: number | null;
       model_type: "torch";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "uv_vllm";
     }
   | {
@@ -1038,6 +1091,7 @@ export type BenchmarkFlags =
       http_timeout_seconds?: number | null;
       model_type: "torch";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "uv_vllm";
     }
   | {
@@ -1046,6 +1100,7 @@ export type BenchmarkFlags =
       http_timeout_seconds?: number | null;
       model_type: "torch";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "docker_sglang";
     }
   | {
@@ -1054,6 +1109,7 @@ export type BenchmarkFlags =
       http_timeout_seconds?: number | null;
       model_type: "torch";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "docker_sglang";
     }
   | {
@@ -1062,6 +1118,7 @@ export type BenchmarkFlags =
       http_timeout_seconds?: number | null;
       model_type: "torch";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "uv_sglang";
     }
   | {
@@ -1070,6 +1127,7 @@ export type BenchmarkFlags =
       http_timeout_seconds?: number | null;
       model_type: "torch";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "uv_sglang";
     }
   | {
@@ -1078,6 +1136,7 @@ export type BenchmarkFlags =
       http_timeout_seconds?: number | null;
       model_type: "torch";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "docker_vllm";
     }
   | {
@@ -1086,6 +1145,7 @@ export type BenchmarkFlags =
       http_timeout_seconds?: number | null;
       model_type: "torch";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "uv_vllm";
     }
   | {
@@ -1094,6 +1154,7 @@ export type BenchmarkFlags =
       http_timeout_seconds?: number | null;
       model_type: "torch";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "docker_sglang";
     }
   | {
@@ -1102,6 +1163,7 @@ export type BenchmarkFlags =
       http_timeout_seconds?: number | null;
       model_type: "torch";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "uv_sglang";
     }
   | {
@@ -1177,6 +1239,7 @@ export type BenchmarkFlags =
       benchmark_type: "prefill_throughput";
       model_type: "openvino";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "uv_openvino";
     }
   | {
@@ -1184,6 +1247,7 @@ export type BenchmarkFlags =
       benchmark_type: "decode_throughput";
       model_type: "openvino";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "uv_openvino";
     }
   | {
@@ -1191,6 +1255,7 @@ export type BenchmarkFlags =
       benchmark_type: "end_to_end_latency";
       model_type: "openvino";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "uv_openvino";
     }
   | {
@@ -1199,6 +1264,7 @@ export type BenchmarkFlags =
       http_timeout_seconds?: number | null;
       model_type: "openvino";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "ovms";
     }
   | {
@@ -1207,6 +1273,7 @@ export type BenchmarkFlags =
       http_timeout_seconds?: number | null;
       model_type: "openvino";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "ovms";
     }
   | {
@@ -1215,6 +1282,7 @@ export type BenchmarkFlags =
       http_timeout_seconds?: number | null;
       model_type: "openvino";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "ovms";
     }
   | {
@@ -1222,6 +1290,7 @@ export type BenchmarkFlags =
       benchmark_type: "prefill_throughput";
       model_type: "onnx_genai";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "uv_onnx_genai";
     }
   | {
@@ -1229,6 +1298,7 @@ export type BenchmarkFlags =
       benchmark_type: "decode_throughput";
       model_type: "onnx_genai";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "uv_onnx_genai";
     }
   | {
@@ -1236,6 +1306,7 @@ export type BenchmarkFlags =
       benchmark_type: "end_to_end_latency";
       model_type: "onnx_genai";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "uv_onnx_genai";
     }
   | {
@@ -1243,6 +1314,7 @@ export type BenchmarkFlags =
       benchmark_type: "prefill_throughput";
       model_type: "onnx_genai";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "onnx_genai_ios_pipette";
     }
   | {
@@ -1250,6 +1322,7 @@ export type BenchmarkFlags =
       benchmark_type: "decode_throughput";
       model_type: "onnx_genai";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "onnx_genai_ios_pipette";
     }
   | {
@@ -1257,6 +1330,7 @@ export type BenchmarkFlags =
       benchmark_type: "end_to_end_latency";
       model_type: "onnx_genai";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "onnx_genai_ios_pipette";
     }
   | {
@@ -1265,6 +1339,7 @@ export type BenchmarkFlags =
       http_timeout_seconds?: number | null;
       model_type: "gguf_vision";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "trt_edgellm";
     }
   | {
@@ -1280,6 +1355,7 @@ export type BenchmarkFlags =
       http_timeout_seconds?: number | null;
       model_type: "openvino";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "uv_openvino";
     }
   | {
@@ -1390,6 +1466,7 @@ export type BenchmarkFlags =
       benchmark_type: "prefill_throughput";
       model_type: "core_ai";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "core_ai_macos_pipette";
     }
   | {
@@ -1397,6 +1474,7 @@ export type BenchmarkFlags =
       benchmark_type: "decode_throughput";
       model_type: "core_ai";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "core_ai_macos_pipette";
     }
   | {
@@ -1404,6 +1482,7 @@ export type BenchmarkFlags =
       benchmark_type: "end_to_end_latency";
       model_type: "core_ai";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "core_ai_macos_pipette";
     }
   | {
@@ -1411,6 +1490,7 @@ export type BenchmarkFlags =
       benchmark_type: "decode_throughput";
       model_type: "apple_foundation_text";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "apple_foundation";
     }
   | {
@@ -1418,6 +1498,7 @@ export type BenchmarkFlags =
       benchmark_type: "end_to_end_latency";
       model_type: "apple_foundation_text";
       readiness?: ReadinessOverrides | null;
+      repetitions?: number | null;
       runtime_type: "apple_foundation";
     };
 /**
@@ -2754,6 +2835,11 @@ export type PlannedImport1 =
     };
 /**
  * This interface was referenced by `ApiSchema`'s JSON-Schema
+ * via the `definition` "SessionState".
+ */
+export type SessionState = "waiting" | "ready" | "ended";
+/**
+ * This interface was referenced by `ApiSchema`'s JSON-Schema
  * via the `definition` "UserPreauthUsage".
  */
 export type UserPreauthUsage = "single_use" | "multi_use";
@@ -3688,6 +3774,7 @@ export interface ClientDetail {
   device_ram_bytes?: number | null;
   last_seen_at: string | null;
   may_administer: boolean;
+  may_open_session: boolean;
   name?: string | null;
   organization: string;
   owner?: ClientOwner | null;
@@ -4571,6 +4658,17 @@ export interface VaultResourceDetail {
 }
 /**
  * This interface was referenced by `ApiSchema`'s JSON-Schema
+ * via the `definition` "OpenSessionRequest".
+ */
+export interface OpenSessionRequest {
+  client_id: string;
+  expires_at?: string | null;
+  image?: string | null;
+  max_duration?: number | null;
+  ssh_public_key?: string | null;
+}
+/**
+ * This interface was referenced by `ApiSchema`'s JSON-Schema
  * via the `definition` "OrgBenchmark".
  */
 export interface OrgBenchmark {
@@ -4849,6 +4947,67 @@ export interface RevisionDryRun {
   restored_job_count: number;
   satisfied_job_count: number;
   unchanged: boolean;
+}
+/**
+ * This interface was referenced by `ApiSchema`'s JSON-Schema
+ * via the `definition` "SessionFiled".
+ */
+export interface SessionFiled {
+  authorized_key_count: number;
+  campaign_id: string;
+  client_id: string;
+  expires_at: string;
+  image?: string | null;
+  max_duration: number;
+  plan_id: string;
+}
+/**
+ * This interface was referenced by `ApiSchema`'s JSON-Schema
+ * via the `definition` "SessionHistoryRow".
+ */
+export interface SessionHistoryRow {
+  client_id: string;
+  duration_secs: number | null;
+  end_cause: SessionEndCause | null;
+  max_duration: number;
+  plan_id: string;
+  requested_at: string;
+  started_at: string | null;
+  user_id: string;
+}
+/**
+ * This interface was referenced by `ApiSchema`'s JSON-Schema
+ * via the `definition` "SessionHistoryRowPage".
+ */
+export interface SessionHistoryRowPage {
+  items: SessionHistoryRow[];
+  next_cursor: string | null;
+  unreadable: number;
+}
+/**
+ * This interface was referenced by `ApiSchema`'s JSON-Schema
+ * via the `definition` "SessionReadyReport".
+ */
+export interface SessionReadyReport {
+  address: string;
+  host_key: string;
+  login: string;
+  port: number;
+}
+/**
+ * This interface was referenced by `ApiSchema`'s JSON-Schema
+ * via the `definition` "SessionView".
+ */
+export interface SessionView {
+  client_id: string;
+  end_cause: SessionEndCause | null;
+  max_duration: number;
+  may_cancel: boolean;
+  plan_id: string;
+  plan_status: PlanStatus;
+  ready: SessionReadyReport | null;
+  remaining_secs: number | null;
+  state: SessionState;
 }
 /**
  * This interface was referenced by `ApiSchema`'s JSON-Schema

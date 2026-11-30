@@ -20,4 +20,4 @@ id, whatever the caller's plan scope, as
 |--------|------|
 | 204 | The campaign record is deleted; its plans are kept |
 | 403 | The caller may not administer the record ([who may do what](../campaigns.md#who-may-do-what)) |
-| 409 | The campaign is [locked](update_campaign.md), or a plan the campaign filed still runs. The message quotes the lock note or names each such plan |
+| 409 | The campaign is [locked](update_campaign.md), or a plan the campaign filed still runs. The message quotes the lock note or names each such plan. Or the route rejects a [session campaign](../campaigns.md#session-campaigns) |

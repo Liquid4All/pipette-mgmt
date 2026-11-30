@@ -42,6 +42,7 @@ pub mod requeue_eval;
 pub mod run_evidence;
 pub mod score;
 pub mod scoring_service;
+pub mod session_audit;
 pub mod submission;
 pub mod user_admin;
 pub mod variant_edit;

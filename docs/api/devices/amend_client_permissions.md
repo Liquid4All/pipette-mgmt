@@ -1,8 +1,8 @@
 # `PATCH /api/v1/clients/{client_id}/permissions`
 
-Grant or revoke what the device may do: `submit_results`, `perform_work`. What
-the permissions mean, the scope, and the answer both permission routes share are
-[device permissions](../devices.md#device-permissions).
+Grant or revoke `submit_results`, `perform_work`, or `host_sessions`. See
+[device permissions](../devices.md#device-permissions) for the permission
+definitions, request scope, and response.
 
 `PATCH` amends, with `add` and `remove`: at least one, and no name in both. It goes through the
 store's read-modify-write, so two administrators amending at once keep each

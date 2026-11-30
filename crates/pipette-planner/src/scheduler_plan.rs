@@ -413,7 +413,10 @@ pub enum SchedulerPlanError {
     #[error("variant {index}: `client_versions` lists {version:?} twice")]
     DuplicateClientVersion { index: usize, version: String },
     /// A plan pairs each benchmark with each model and runtime. A session has neither.
-    #[error("variant {index}: benchmark `{benchmark}` is a session. A plan cannot name a session.")]
+    #[error(
+        "variant {index}: benchmark `{benchmark}` is a session. A plan cannot name a session; \
+         file one with POST /api/v1/sessions."
+    )]
     SessionBenchmark {
         index: usize,
         benchmark: BenchmarkId,

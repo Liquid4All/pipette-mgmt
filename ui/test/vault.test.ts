@@ -138,9 +138,9 @@ describe("the vault", () => {
 
   test("a resource's page sits under its owner's listing, as pages::owner_branch picks it", () => {
     const known = [{ org_id: "org_acme", slug: "acme" }, null];
-    expect(ownerBranch(acme, known, VAULT_PAGES))
+    expect(ownerBranch(acme, known, VAULT_PAGES, true))
       .toEqual({ href: "/app/orgs/acme/vault", section: [{ label: "Organizations", href: "/app/orgs" }, { label: "acme", href: "/app/orgs/acme" }] });
-    expect(ownerBranch(rival, known, VAULT_PAGES)).toEqual({ href: "/app/vault", section: [] });
+    expect(ownerBranch(rival, known, VAULT_PAGES, true)).toEqual({ href: "/app/vault", section: [] });
   });
 
   test("a descriptor's vault sources read under their labels, or the names the read gives their resources", () => {

@@ -15,8 +15,7 @@ The body is `PlanView`.
 groups, where `progress_snapshot.starved_groups` is the live form; the two can
 legitimately disagree once clients register after ingestion.
 
-At the withheld tier, each warning keeps its `job_ids` and a reason rebuilt
-from their count, such as `1 job matches no working client`. Each
+At the withheld tier ([fleet disclosure](../devices.md#fleet-disclosure)), each
 `progress_snapshot.starved_groups[]` keeps only `job_ids`; `requires`, `any_of`,
 `clients`, `exclude_clients`, `excludes`, and `not_all_of` are absent. At the full
 tier, the clause fields retain their stored shape, including omission of empty
@@ -49,5 +48,3 @@ names a real plan, which is the one thing an own-scoped caller must not learn.
 |--------|------|
 | 200 | The plan |
 | 400 | `plan_id` in the path contains characters outside `[A-Za-z0-9-]`, or `names` is not a boolean |
-| 401 | Missing or invalid auth headers, or an `X-Client-Id` that is not a `user_…` |
-| 403 | Caller holds neither `read_plans` nor `read_any_plans` |

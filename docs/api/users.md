@@ -381,9 +381,10 @@ follow. Sets travel as sorted `snake_case` arrays, `[]` when empty, never an
 absent key, except `stored_permissions`, which a caller that does not
 administer the account never reads ([reading a set](#reading-a-set)).
 
-- **Each name belongs to one kind.** `submit_results` and `perform_work` are a
-  device's ([device permissions](devices.md#device-permissions)); every other
-  name is an account's. A route that requires a name therefore admits one kind:
+- **Each name belongs to one kind.** Devices can hold three
+  [device permissions](devices.md#device-permissions): `submit_results`,
+  `perform_work`, and `host_sessions`. All other permissions apply to accounts.
+  A route that requires a name therefore admits one kind:
   a device's key on an account route is refused at the header (`401`, or `403`
   at [`POST /api/v1/plans/validate`](plans/validate_plan.md)), before the body
   is read. A grant naming the other kind's permission is a `400`, and such a
@@ -412,9 +413,18 @@ administer the account never reads ([reading a set](#reading-a-set)).
 | `manage_orgs` | `read_orgs`: an administrator reads back what it changes |
 | `manage_any_orgs` | `manage_orgs`, `read_any_orgs`, `read_orgs` |
 | `edit_any_catalog` | `edit_catalog` |
+| `open_any_sessions` | `open_sessions` |
 
-`read_plans`, `cancel_plans`, `read_clients`, `read_orgs` and `edit_catalog`
-imply nothing.
+These permissions imply no other permissions.
+
+- `read_plans`
+- `cancel_plans`
+- `read_clients`
+- `read_orgs`
+- `edit_catalog`
+- `open_sessions`
+- `cancel_any_sessions`
+
 `read_any_orgs` does not reach the vault ([the vault](vault.md)), and roster
 routes that return device records need `read_clients` as well
 ([organizations](orgs.md)).
@@ -476,7 +486,7 @@ routes take names alone.
 |---|---|
 | `org_member` | `submit_plans`, `read_plans`, `cancel_plans`, `read_clients`, `edit_catalog` |
 | `org_admin` | `org_member`'s, plus `read_orgs`, `manage_orgs`, `manage_clients` |
-| `server_admin` | `submit_any_plans`, `read_any_plans`, `cancel_any_plans`, `read_any_clients`, `manage_any_orgs`, `manage_any_clients`, `edit_any_catalog` |
+| `server_admin` | `submit_any_plans`<br>`read_any_plans`<br>`cancel_any_plans`<br>`read_any_clients`<br>`manage_any_orgs`<br>`manage_any_clients`<br>`edit_any_catalog`<br>`open_any_sessions`<br>`cancel_any_sessions` |
 
 ### Reading a set
 
@@ -498,22 +508,26 @@ grantable to an account, nor the reverse.
 |---|---|---|
 | `submit_results` | device | Submit an ad-hoc result for the caller's own device, with a server-minted `job_id`. |
 | `perform_work` | device | Take queued work: claim, heartbeat and reclaim jobs, fetch their corpus and the vault artifacts the device's owner owns, and report a claimed job. |
+| `host_sessions` | device | Accept session jobs. This permission is independent of `perform_work`. The server returns the `session` catalog entry to an approved device with `host_sessions` ([`GET /benchmarks`](../httpapi.md#25-get-benchmarks)). |
 | `submit_plans` | account | File and check plans, attributed to the caller. A plan goes into a campaign of the caller or of its organization, and may name the vault resources of the caller and of the organization. Change the note of a plan in a campaign the caller may file into, or of one the caller filed outside a campaign. Create campaigns. Rename, hand over and delete the caller's campaigns. |
 | `submit_any_plans` | account | The same, where a job may name any organization's private benchmark and any vault resource. Nothing more: other owners' campaigns take `read_any_plans`, `manage_any_orgs` and `cancel_any_plans`. |
 | `read_plans` | account | Read the plans of the campaigns the caller reads, and those it filed outside any campaign. |
 | `read_any_plans` | account | Read every plan, and every model-params row. |
-| `cancel_plans` | account | Cancel the plans of the caller's own and its organization's campaigns, and those it filed outside any campaign. |
-| `cancel_any_plans` | account | Cancel every plan. |
-| `read_clients` | account | Read the devices the caller's plans can reach, and the fleet detail in plan reads and plan documents ([fleet disclosure](devices.md#fleet-disclosure)). |
+| `cancel_plans` | account | Cancel the plans of the caller's own and its organization's campaigns, and those it filed outside any campaign. A session plan takes the session cancel route instead. |
+| `cancel_any_plans` | account | Cancel every plan except a session plan. |
+| `read_clients` | account | Read the devices that the caller's plans can use. Read the device inventory of the caller's organization. Read device details in plan responses and plan documents ([fleet disclosure](devices.md#fleet-disclosure)). |
 | `read_any_clients` | account | The same over the whole fleet. |
-| `read_orgs` | account | Read the **roster** of the caller's own organization: the organization, its accounts, what each holds, and which devices belong where. A roster read that returns device records needs `read_clients` as well. |
-| `read_any_orgs` | account | The same for every organization and account, and every organization's private catalog. |
+| `read_orgs` | account | Read the caller's organization, its accounts, and the permissions for each account. |
+| `read_any_orgs` | account | Read every organization, its accounts and their permissions, and its private catalog. With `read_clients`, read every organization's device inventory. |
 | `manage_orgs` | account | Administer the caller's own organization: its people, its vault resources, its private benchmarks and its campaigns' records. **The delegation grant.** |
 | `manage_any_orgs` | account | The same everywhere, plus creating organizations and writing every model-params row. `server_admin` only. |
 | `manage_clients` | account | Administer the devices the caller's own organization holds: approve, reject, update, delete, set the owner, grant device permissions, and mint the client pre-auth keys that register a device into it. |
 | `manage_any_clients` | account | The same for every device. The only grant that moves a device between organizations. `server_admin` only. |
 | `edit_catalog` | account | Create and change org entries of the descriptor catalog in the caller's own organization. A service account may hold it. A member reads the org's entries without this grant. This grant changes no global entry. |
 | `edit_any_catalog` | account | Create and change org entries of the descriptor catalog in every organization, and read the entries of every organization. A holder that belongs to an organization sees the entries of that organization with bare names. A service account cannot hold it. This grant changes no global entry. |
+| `open_sessions` | account | Open a session on a device that the caller's own organization owns. Read and cancel the sessions that the caller opened. Only the `server_admin` group includes this permission. An operator can grant it by name. A service account cannot hold it. |
+| `open_any_sessions` | account | Open a session on any device. A service account cannot hold it. Only the `server_admin` group includes this permission. An operator can grant it by name. |
+| `cancel_any_sessions` | account | Cancel every session ([sessions](sessions.md#who-may-do-what)). No other permission implies it. A service account cannot hold it. Only the `server_admin` group includes this permission. An operator can grant it by name. |
 
 ## Account administration
 
@@ -534,27 +548,6 @@ organization and the accounts on it are one thing to read and one thing to
 administer, so they share a name rather than each having its own. Both are
 scoped to the caller's own organization, with `read_any_orgs` and
 `manage_any_orgs` as their server-wide forms.
-
-The routes that answer an account carry `UserView`
-([The OpenAPI document](../httpapi.md#15-the-openapi-document)): its record and
-two sets, `permissions`, the resolved set, and `stored_permissions`, the set as
-stored, which a `remove` reaches
-([`PATCH /api/v1/users/{user_id}/permissions`](users/amend_permissions.md)); a
-name in the first and not the second is held through a wider one.
-[`PATCH /api/v1/users/{user_id}`](users/update_user.md) and
-[`PUT /api/v1/users/{user_id}/permissions`](users/set_permissions.md) answer
-`ChangedUserView`, the same plus `changed`
-([Write answers](../httpapi.md#16-write-answers)).
-[`GET /api/v1/users/{user_id}`](users/get_user.md) answers `UserDetail`, which
-adds what the reader may do to the account, as the writes judge it
-([the rules that make delegation safe](#the-rules-that-make-delegation-safe)). A
-reader whose `manage_orgs` covers the account's organization, even one
-outranked, also gets `awaits_sign_in`: `true` while nobody has signed in as the
-account and it holds no key, what a pre-auth mint for a person
-([`POST /api/v1/users/{user_id}/preauth-keys`](users/mint_preauth_key.md)) and a
-retype to a service
-([the rules that make delegation safe](#the-rules-that-make-delegation-safe))
-both need.
 
 ## The rules that make delegation safe
 
@@ -660,14 +653,6 @@ one or replaces a reader's campaigns.
   campaign it lists mints one, and registration checks it again (`403`): an
   administrator of its organization does not take over a scope someone wider
   set.
-
-**A rollback past the scope widens every reader.** A build older than the scope
-does not read it, and serves a reader as a member of its organization holding
-`read_plans`, from its first request. Before you deploy such a build, disable
-every reader (`users list` shows the service accounts, `users show` a scope,
-`users disable` stops one); a disabled account stays refused on every build.
-[Reverting the SQL migration](../storage.md) that adds the scope is refused
-until no reader exists.
 
 An account **cannot disable itself**, nor remove its own `manage_orgs` or
 `manage_any_orgs`, nor, scoped to an organization, release itself from it

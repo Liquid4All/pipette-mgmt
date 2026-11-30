@@ -285,13 +285,9 @@ async fn test_throughput_scoring_produces_metrics() -> anyhow::Result<()> {
 /// A successful session writes one warehouse row with its duration in seconds.
 /// The model and runtime columns are null.
 #[tokio::test]
-async fn test_a_session_scores_to_its_duration_alone() -> anyhow::Result<()> {
+async fn test_a_built_in_session_scores_to_its_duration_alone() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     setup_benchmarks(dir.path())?;
-    std::fs::write(
-        dir.path().join("benchmarks/session.toml"),
-        r#"benchmark_type = "session""#,
-    )?;
     let state = make_state(dir.path()).await?;
     let (sk, client_id) = register_and_approve(&state).await?;
 

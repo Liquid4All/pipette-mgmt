@@ -95,10 +95,10 @@ async fn api_listing(
         ));
     }
     // One listing of the ownerships, not a read per record. Before any shortcut
-    // below, so `org_id` is refused outside its roster.
+    // below, so `org_id` is refused outside the caller's reach.
     let owned = match (query.owned, &query.org_id) {
         (Some(wanted), _) => Some((wanted, owned_ids(state).await?)),
-        // The organization's roster read, 404 outside it, as `GET /api/v1/orgs/{org_id}/clients`.
+        // Same scope as `GET /api/v1/orgs/{org_id}/clients`.
         (None, Some(org_id)) => {
             let (_, owners) =
                 crate::api_v1::orgs::device_owners(state, caller, &OrgRef::Id(org_id.clone()))
@@ -376,12 +376,24 @@ async fn record(
         futures::try_join!(crate::api_v1::clients::device_reach(state, caller), async {
             Ok(campaign_backlog(state, caller, client_id, counted_at).await)
         },)?;
-    let may_administer = reach
-        .as_ref()
-        .is_some_and(|scope| scope.may_administer(row.owner.as_ref().map(ClientOwner::org_id)));
+    let owning_org = row.owner.as_ref().map(ClientOwner::org_id);
+    let may_administer = crate::api_v1::clients::administers(reach.as_ref(), row.owner.as_ref());
+    let may_open_session = crate::api_v1::sessions::may_open_session(
+        state,
+        caller,
+        owning_org,
+        row.client.status,
+        |permission| client_permission::effective_holds(row.permissions.as_ref(), permission),
+    )
+    .await
+    .inspect_err(|e| {
+        tracing::warn!(error = %e, %client_id, "session eligibility query failed; hiding the offer");
+    })
+    .unwrap_or(false);
     Ok(ClientDetail {
         view: row.view(may_administer),
         may_administer,
+        may_open_session,
         backlog_by_campaign,
     })
 }
@@ -546,9 +558,7 @@ pub(crate) async fn one(state: &AppState, client_id: &ClientId) -> Result<FleetR
         client,
         owner,
         tags,
-        permissions: pipette_plan_types::ClientPermissionSet::from(&client_permission::effective(
-            permissions,
-        )),
+        permissions,
         reindex_pending,
         last_seen_at,
         backlog: backlog(counts.as_ref(), client_id),
@@ -560,7 +570,7 @@ pub(crate) struct FleetRow {
     client: Client,
     owner: Option<ClientOwner>,
     tags: BTreeSet<Tag>,
-    permissions: pipette_plan_types::ClientPermissionSet,
+    permissions: Option<ClientPermissionSet>,
     reindex_pending: bool,
     last_seen_at: Option<Timestamp>,
     backlog: Option<Backlog>,
@@ -576,7 +586,9 @@ impl FleetRow {
                 owner: self.owner,
             },
             tags: self.tags,
-            permissions: self.permissions,
+            permissions: pipette_plan_types::ClientPermissionSet::from(
+                &client_permission::effective(self.permissions),
+            ),
             reindex_pending: self.reindex_pending,
             last_seen_at: self.last_seen_at,
             backlog: self.backlog,

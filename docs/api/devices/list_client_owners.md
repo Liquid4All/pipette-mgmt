@@ -33,5 +33,4 @@ one is a `404` whatever the caller administers.
 | Status | When |
 |--------|------|
 | 400 | `client_id` contains characters outside the id charset, or `type` is not `org` |
-| 401 | Missing or invalid auth headers, or an `X-Client-Id` that is not a `user_…` |
 | 403 | Caller holds neither `read_clients` nor `read_any_clients`; or `this device is outside your device scope`: no `manage_clients`, or a scope that does not reach the device |

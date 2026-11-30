@@ -11,6 +11,9 @@ on:
   # stack merged. The `build-complete` gate is required on `main`, and it can
   # only gate what it runs on.
   pull_request:
+  # Nightly, so a break from a toolchain, image or dependency shows without a merge. Never publishes.
+  schedule:
+    - cron: "30 5 * * *"
 
 concurrency:
   # Only pull requests supersede each other. Pushes key on run_id, so a second
@@ -522,13 +525,13 @@ jobs:
       # GHCR needs no configured secret: the job-scoped GITHUB_TOKEN carries
       # `packages: write`.
       - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
+        if: github.event_name == 'push'
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f  # v4.6.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build image (pushed by digest, except on pull requests)
+      - name: Build image (pushed by digest on pushes only)
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         env:
@@ -543,7 +546,7 @@ jobs:
           # release branches push. Digest-only push needs the `outputs` form,
           # so the whole exporter switches rather than a `push:` flag.
           outputs: >-
-            ${{ github.event_name == 'pull_request'
+            ${{ github.event_name != 'push'
               && 'type=cacheonly'
               || format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', needs.release-metadata.outputs.image) }}
           # Layer cache to GitHub Actions cache. The wrapper image only has
@@ -555,7 +558,7 @@ jobs:
             type=gha,scope=docker-${{ matrix.arch }}-main
           cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}-${{ github.ref_name }}
       - name: Export digest
-        if: github.event_name != 'pull_request'
+        if: github.event_name == 'push'
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
@@ -564,7 +567,7 @@ jobs:
           mkdir -p /tmp/digests
           touch "/tmp/digests/${DIGEST#sha256:}"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
-        if: github.event_name != 'pull_request'
+        if: github.event_name == 'push'
         with:
           name: docker-digest-${{ matrix.arch }}
           path: /tmp/digests/*
@@ -572,7 +575,7 @@ jobs:
           retention-days: 1
 
   docker-image-publish:
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'push'
     needs: [release-metadata, docker-image-build]
     permissions:
       contents: read

@@ -1552,6 +1552,58 @@ async fn test_lost_lease_limit_zero_always_recycles() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A session job retires at its first lost lease, whatever
+/// `plan_lost_lease_limit` is.
+#[rstest]
+#[tokio::test]
+async fn test_session_retired_at_its_first_lost_lease(
+    #[values(0, 3)] plan_lost_lease_limit: usize,
+) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let Some(queue) = pipette_web_testkit::sql_queue_state_from_config(
+        dir.path(),
+        pipette_core::config::Config {
+            plan_lost_lease_limit,
+            ..pipette_web_testkit::test_config(dir.path())
+        },
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    let state = &queue.state;
+    let (_, client) = register_and_approve(state).await?;
+    let mut body = todo_job_body("session-1", &[client.as_str()], "session");
+    body.get_mut("spec")
+        .and_then(Value::as_object_mut)
+        .context("the job body has a spec")?
+        .insert("max_duration".into(), json!(3600));
+    let job = seed_avail(
+        state.todo_store.as_ref(),
+        "session-1",
+        ExpiresAt::Never,
+        &body,
+    )
+    .await?;
+    run_qm(state).await?;
+
+    lose_lease(state, &job, &client, 10).await?;
+
+    let record = state
+        .submission_store
+        .get_submission(&job)
+        .await?
+        .context("the first loss retires the session")?;
+    assert_eq!(record.body["failure_source"], "lease_lost");
+    assert_eq!(
+        record.body["failure_reason"],
+        format!("Lease lost without a result 1 times (clients: {client})")
+    );
+    assert!(state.todo_store.list_leases().await?.is_empty());
+    assert!(state.todo_store.get_avail_by_job(&job).await?.is_none());
+    Ok(())
+}
+
 /// Best-effort teardown can leave the `avail/` entry of a recorded job behind;
 /// expiry removes it and keeps the record, in `processed/` or mid-scoring.
 #[rstest]
@@ -4445,7 +4497,15 @@ async fn queue_register_claim_and_recycle() -> anyhow::Result<()> {
     assert_eq!(claimed["job_id"], job.as_str());
     let expired = Timestamp::now() - jiff::SignedDuration::from_hours(1);
     assert_eq!(
-        state.todo_store.renew_lease(&job, &client, expired).await?,
+        state
+            .todo_store
+            .renew_lease(
+                &job,
+                &client,
+                expired,
+                pipette_store::LeaseRenewal::Heartbeat
+            )
+            .await?,
         RenewLeaseResult::Renewed(ExpiresAt::Never)
     );
     run_qm(state).await?;

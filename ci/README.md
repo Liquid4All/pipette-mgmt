@@ -40,6 +40,7 @@ The checks, and the rule each one defends:
 | `em-dash-rust` | no em dashes in user-visible Rust copy |
 | `em-dash-docs` | no em dashes in Markdown prose |
 | `md-links` | a relative Markdown link names a file that exists and, with a `#anchor` into a `.md` file, one of its headings |
+| `md-section-refs` | a `§N.N` reference in Markdown names a numbered heading: of the doc named right before it (`httpapi.md §2.4`) or linked from it (`[§2.4](httpapi.md#...)`), else of its own file. A doc outside this repository is skipped |
 | `em-dash-python` | no em dashes in Python strings a person reads |
 | `test-targets` | every `crates/*/tests/*.rs`, and every module beside a `tests/<dir>/main.rs` target, is wired into a test binary, since `autotests = false` means an unlisted one never runs |
 

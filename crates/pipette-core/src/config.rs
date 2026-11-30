@@ -11,6 +11,7 @@ use pipette_plan_types::{
     MlxMacosPipetteFlavor, OnnxGenaiIosPipetteFlavor, OvmsFlavor, RuntimeType,
 };
 
+use crate::benchmark::MAX_SESSION_DURATION_SECS;
 use crate::parquet_utils::WriterOpts;
 
 /// One object-store section (`[storage]`, `[auth_storage]`,
@@ -174,9 +175,8 @@ pub struct Config {
     /// and the dataset cache. Defaults to `local_fs` at `./data`.
     #[serde(default)]
     pub storage: StorageConfig,
-    /// Required. The object store for identities, keys and their claims, kept
-    /// apart so a private bucket can hold them. With `[database]`, those
-    /// records live there instead.
+    /// Required. The object store the object-store identity, key and claim
+    /// stores are built on; `[database]` holds those records.
     pub auth_storage: StorageConfig,
     /// The object store the scores service writes the eval corpora it packs
     /// to, `scores-packages/tars/{digest}.tar`: `dataset-cache build` registers
@@ -317,6 +317,13 @@ pub struct Config {
     /// Must be non-zero. Defaults to 5000.
     #[serde(default = "default_plan_max_jobs")]
     pub plan_max_jobs: NonZeroUsize,
+    /// The longest session, in seconds, that `POST /api/v1/sessions` files.
+    /// The route uses this value if the request omits the duration or exceeds it.
+    /// Must be between 1 and 16,777,216 seconds.
+    /// The route returns `503` if you omit this setting. Leave it unset until
+    /// all queue writers enforce the session queue rules (`operations.md`).
+    #[serde(default, deserialize_with = "deserialize_session_max_duration")]
+    pub session_max_duration_secs: Option<NonZeroU64>,
     /// Rows a list route returns when the caller names no `limit`. Every list
     /// route shares it, so one setting moves the whole API's page size. Must be
     /// non-zero and at most `list_max_limit`. Defaults to 50.
@@ -361,8 +368,8 @@ pub struct Config {
     #[serde(default)]
     pub clerk: Option<ClerkConfig>,
     /// Required. The PostgreSQL database that holds the records
-    /// (`docs/design/sql-record-store.md`) and the job queue
-    /// (`docs/design/sql-job-queue.md`).
+    /// (`docs/storage.md`) and the job queue
+    /// (`docs/queue.md`).
     pub database: DatabaseConfig,
 }
 
@@ -718,7 +725,7 @@ pub struct DuckDbConfig {
     /// PostgreSQL ones). It must reach `database`.
     pub user: String,
     pub password: DuckDbPassword,
-    /// The database queried: it must publish what `docs/storage.md` lists for
+    /// The database queried: it must publish what `docs/warehouse.md` lists for
     /// the results reads.
     /// Defaults to `internal`.
     #[serde(default = "default_duckdb_database")]
@@ -835,6 +842,18 @@ fn deserialize_parquet_zstd_level<'de, D: Deserializer<'de>>(d: D) -> Result<Zst
     }
     ZstdLevel::try_new(raw)
         .map_err(|e| serde::de::Error::custom(format!("invalid parquet_zstd_level {raw}: {e}")))
+}
+
+fn deserialize_session_max_duration<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<NonZeroU64>, D::Error> {
+    let limit = Option::<NonZeroU64>::deserialize(d)?;
+    if limit.is_some_and(|seconds| seconds.get() > MAX_SESSION_DURATION_SECS) {
+        return Err(serde::de::Error::custom(format!(
+            "session_max_duration_secs must be at most {MAX_SESSION_DURATION_SECS}"
+        )));
+    }
+    Ok(limit)
 }
 
 /// A `NonZeroU64` written as a literal. Panicking constructors are denied
@@ -1007,6 +1026,7 @@ impl Default for Config {
             hf_import_max_concurrent: default_hf_import_max_concurrent(),
             hf_max_concurrent_requests: default_hf_max_concurrent_requests(),
             plan_max_jobs: default_plan_max_jobs(),
+            session_max_duration_secs: None,
             list_default_limit: default_list_default_limit(),
             list_max_limit: default_list_max_limit(),
             todo_tmp_max_age_secs: default_todo_tmp_max_age_secs(),
@@ -1929,6 +1949,36 @@ bucket = "my-auth-bucket"
         };
         assert_eq!(timeouts(&config), [None, None], "only maintenance sets it");
         assert_eq!(timeouts(&config.for_queue_maintenance()), [expected; 2]);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::set("session_max_duration_secs = 28800", Some(Some(28800)))]
+    #[case::unset("", Some(None))]
+    #[case::zero("session_max_duration_secs = 0", None)]
+    #[case::at_limit(
+        "session_max_duration_secs = 16_777_216",
+        Some(Some(MAX_SESSION_DURATION_SECS))
+    )]
+    #[case::above_limit("session_max_duration_secs = 16_777_217", None)]
+    fn session_max_duration_secs_parses(
+        #[case] line: &str,
+        #[case] expected: Option<Option<u64>>,
+    ) -> anyhow::Result<()> {
+        let toml = format!(
+            "evals_server_url = \"http://evals:8000\"\n{line}\n\n\
+             [storage]\nbackend = \"s3\"\nbucket = \"data\"\n\n\
+             [auth_storage]\nbackend = \"s3\"\nbucket = \"auth\"\n\n\
+             [database]\n"
+        );
+        let parsed = toml::from_str::<Config>(&toml);
+        match expected {
+            None => assert!(parsed.is_err(), "{parsed:?}"),
+            Some(expected) => assert_eq!(
+                parsed?.session_max_duration_secs.map(NonZeroU64::get),
+                expected
+            ),
+        }
         Ok(())
     }
 

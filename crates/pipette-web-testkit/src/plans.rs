@@ -463,6 +463,7 @@ pub async fn put_idle_campaign_of(
         state_note: None,
         created_at: now,
         updated_at: now,
+        session_of: None,
     };
     state.campaign_store.put_campaign(&campaign).await?;
     Ok(campaign)

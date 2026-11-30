@@ -2,14 +2,15 @@
 //! changes records, refused ones included.
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU64;
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     AuditEventId, CampaignGroupId, CampaignId, CatalogName, CatalogScope, ClientId,
-    DescriptorEntryCreator, JobId, LogoUri, OrgId, PlanId, PolicyKind, PrincipalOwner, UserId,
-    UserKey, UserKeyId, VaultResourceId, empty_as_none,
+    DescriptorEntryCreator, JobId, LogoUri, OrgId, PlanId, PolicyKind, PrincipalOwner,
+    SessionEndCause, UserId, UserKey, UserKeyId, VaultResourceId, empty_as_none,
 };
 
 /// Who acted.
@@ -78,9 +79,10 @@ pub enum AuditActorKind {
 }
 
 /// What was done.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum AuditAction {
     /// A request to a write route: `route` is the pattern, `path` as sent
     /// without the query.
@@ -159,6 +161,43 @@ pub enum AuditAction {
         rerun_job_count: usize,
         marked_job_count: usize,
     },
+    /// A session that the session route filed. The request has its own audit
+    /// event; this one records the session.
+    SessionRequested {
+        plan_id: PlanId,
+        job_id: JobId,
+        /// The session user.
+        user_id: UserId,
+        /// The device of the session.
+        client_id: ClientId,
+        /// The hard limit of the session, in seconds.
+        max_duration: NonZeroU64,
+    },
+    /// The claim that gave a device the session's lease.
+    SessionStarted {
+        plan_id: PlanId,
+        job_id: JobId,
+        /// The start of the lease.
+        #[cfg_attr(feature = "schemars", schemars(with = "String", extend("format" = "date-time")))]
+        leased_at: Timestamp,
+    },
+    /// The end of a session, whatever ended it.
+    SessionEnded {
+        plan_id: PlanId,
+        job_id: JobId,
+        cause: SessionEndCause,
+        /// The seconds from `leased_at` to the end. `None` for a session that
+        /// never started.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_secs: Option<u64>,
+    },
+}
+
+impl AuditAction {
+    /// The action's kind: the `type` tag that serde writes.
+    pub fn kind(&self) -> &'static str {
+        self.into()
+    }
 }
 
 #[derive(
@@ -399,12 +438,72 @@ mod tests {
             "original_created_by": "account:user_0195c3e2-a4f3-7b8c-9d1e-2f3a4b5c6d7e"
         })
     )]
-    fn catalog_action_round_trips(
+    #[case::session_requested(
+        AuditAction::SessionRequested {
+            plan_id: PlanId::try_new("plan-1")?,
+            job_id: JobId::try_new("job-1")?,
+            user_id: UserId::try_new("user_0195c3e2-a4f3-7b8c-9d1e-2f3a4b5c6d7e")?,
+            client_id: ClientId::try_new("ev1_abc")?,
+            max_duration: NonZeroU64::new(3600).ok_or_else(|| anyhow::anyhow!("zero"))?,
+        },
+        json!({
+            "type": "session_requested",
+            "plan_id": "plan-1",
+            "job_id": "job-1",
+            "user_id": "user_0195c3e2-a4f3-7b8c-9d1e-2f3a4b5c6d7e",
+            "client_id": "ev1_abc",
+            "max_duration": 3600
+        })
+    )]
+    #[case::session_started(
+        AuditAction::SessionStarted {
+            plan_id: PlanId::try_new("plan-1")?,
+            job_id: JobId::try_new("job-1")?,
+            leased_at: Timestamp::UNIX_EPOCH,
+        },
+        json!({
+            "type": "session_started",
+            "plan_id": "plan-1",
+            "job_id": "job-1",
+            "leased_at": "1970-01-01T00:00:00Z"
+        })
+    )]
+    #[case::session_ended(
+        AuditAction::SessionEnded {
+            plan_id: PlanId::try_new("plan-1")?,
+            job_id: JobId::try_new("job-1")?,
+            cause: SessionEndCause::HardLimit,
+            duration_secs: Some(3600),
+        },
+        json!({
+            "type": "session_ended",
+            "plan_id": "plan-1",
+            "job_id": "job-1",
+            "cause": "hard_limit",
+            "duration_secs": 3600
+        })
+    )]
+    #[case::session_never_started(
+        AuditAction::SessionEnded {
+            plan_id: PlanId::try_new("plan-1")?,
+            job_id: JobId::try_new("job-1")?,
+            cause: SessionEndCause::Expired,
+            duration_secs: None,
+        },
+        json!({
+            "type": "session_ended",
+            "plan_id": "plan-1",
+            "job_id": "job-1",
+            "cause": "expired"
+        })
+    )]
+    fn an_action_round_trips(
         #[case] action: AuditAction,
         #[case] expected_json: serde_json::Value,
     ) -> anyhow::Result<()> {
         let wire = serde_json::to_value(&action)?;
         assert_eq!(wire, expected_json);
+        assert_eq!(wire["type"], action.kind());
         assert_eq!(serde_json::from_value::<AuditAction>(wire)?, action);
         Ok(())
     }

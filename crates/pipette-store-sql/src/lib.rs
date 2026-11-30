@@ -1,4 +1,4 @@
-//! The record stores on PostgreSQL (`docs/design/sql-record-store.md`). Each
+//! The record stores on PostgreSQL (`docs/storage.md`). Each
 //! write is a `REPEATABLE READ` transaction made atomic by a constraint or a
 //! conditional statement, never a lock; [`retry`] reruns it on a conflict.
 
@@ -25,6 +25,7 @@ mod retry;
 mod run_evidence;
 #[cfg(any(test, feature = "testkit"))]
 pub mod scratch;
+mod session_audit;
 mod submissions;
 mod tags;
 #[cfg(test)]

@@ -23,9 +23,10 @@ use pipette_plan_types::{
 use pipette_store::decode_stats::{DecodeCounts, S3_DECODE};
 use pipette_store::http_stats::{HttpCounts, S3_HTTP};
 use pipette_store::{
-    AvailEntry, ClientStore, CreateOutcome, JobPlanMarker, PlanListing, PlanStore, RecycleResult,
-    RedateResult, ReindexJob, ReindexRequest, STORAGE_CONCURRENCY, SubmissionStore, TagStore,
-    TodoStore, UnreadableObjectError, drain_clients, warn_unreadable_clients,
+    AvailEntry, ClientStore, CreateOutcome, JobPlanMarker, LapsedSessionLease, LeaseKind,
+    LeaseToSettle, PlanListing, PlanStore, RecycleResult, RedateResult, ReindexJob, ReindexRequest,
+    STORAGE_CONCURRENCY, SubmissionStore, TagStore, TodoStore, UnreadableObjectError,
+    drain_clients, effective_lost_lease_limit, warn_unreadable_clients,
 };
 
 use crate::submission::{UnrecordableJobError, record_system_failure};
@@ -42,7 +43,7 @@ pub struct MaintenanceSettings {
     pub lost_lease_limit: usize,
 }
 
-/// Run every queue-maintenance pass. Safe to run repeatedly; eventually
+/// Run every queue-maintenance pass. Safe to run repeatedly and eventually
 /// consistent within one cron interval.
 pub async fn run(
     todo: &dyn TodoStore,
@@ -582,7 +583,8 @@ fn process_cpu_time(usage: &libc::rusage) -> Option<CpuTime> {
 ///
 /// A lost lease is recorded under `lost/`, and a job that reaches
 /// `lost_lease_limit` losses is retired as `lease_lost` (0 disables this), so a
-/// job that crashes its device stops circulating.
+/// job that crashes its device stops circulating. A session job retires at its
+/// first lost lease, whatever `lost_lease_limit` is.
 ///
 /// Returns every listed lease's job (live for GC, since a concurrent recycle can
 /// move it), the jobs resolved terminal here, and the failure count.
@@ -598,7 +600,8 @@ async fn settle_expired_leases(
     let mut recycled = 0usize;
     let mut retired = 0usize;
     let mut failures = 0usize;
-    for lease in todo.list_leases().await? {
+    for entry in todo.leases_for_settlement(None).await? {
+        let lease = &entry.lease;
         seen.insert(lease.job_id.clone());
         if lease.lease_expiry >= now {
             continue;
@@ -607,7 +610,7 @@ async fn settle_expired_leases(
             (&lease.job_id, &lease.client_id, lease.lease_expiry);
         // A failure leaves the lease for the next run: a wrong guess could re-run
         // a finished job and clobber its record.
-        match settle_expired_lease(todo, submissions, catalog, &lease, lost_lease_limit, now).await
+        match settle_expired_lease(todo, submissions, catalog, &entry, lost_lease_limit, now).await
         {
             Ok(ExpiredLease::Settled(LeaseResolution::Recycled)) => {
                 tracing::info!(
@@ -639,7 +642,7 @@ async fn settle_expired_leases(
                 }
                 resolved.insert(job_id.clone());
             }
-            Ok(ExpiredLease::Settled(LeaseResolution::Gone)) => {
+            Ok(ExpiredLease::Settled(LeaseResolution::Gone | LeaseResolution::RetiringSession)) => {
                 tracing::debug!(job_id = %job_id, client_id = %client_id, "expired lease already resolved elsewhere");
             }
             Err(e) => {
@@ -670,32 +673,62 @@ pub enum ExpiredLease {
 
 /// Settle one expired lease; see [`settle_expired_leases`].
 ///
-/// A holder that renews its lapsed lease just before a retirement keeps a lease
-/// on a recorded job; a later run deletes it once it lapses.
+/// A benchmark holder can renew during retirement. If that happens, a later
+/// run removes its lease after it lapses.
 pub async fn settle_expired_lease(
     todo: &dyn TodoStore,
     submissions: &dyn SubmissionStore,
     catalog: &HashMap<BenchmarkId, Benchmark>,
-    lease: &Lease,
+    entry: &LeaseToSettle,
     lost_lease_limit: usize,
     now: Timestamp,
 ) -> anyhow::Result<ExpiredLease> {
+    let lease = &entry.lease;
     let Lease {
         job_id,
         expires_at,
         client_id,
         lease_expiry,
     } = lease;
+    let session_body = match entry.kind {
+        LeaseKind::Benchmark => None,
+        LeaseKind::PendingSession | LeaseKind::DeliveredSession => {
+            match todo.get_lapsed_session_lease(lease).await? {
+                None => return Ok(ExpiredLease::Settled(LeaseResolution::Gone)),
+                Some(LapsedSessionLease::PendingGrant) => {
+                    return resolve_or_recycle_lease(
+                        todo,
+                        submissions,
+                        job_id,
+                        *expires_at,
+                        client_id,
+                        *lease_expiry,
+                    )
+                    .await
+                    .map(ExpiredLease::Settled);
+                }
+                Some(LapsedSessionLease::Delivered(body)) => Some(body),
+            }
+        }
+    };
+    let session = session_body.is_some();
+    let lost_lease_limit = effective_lost_lease_limit(session, lost_lease_limit);
     if lost_lease_limit > 0 && !submissions.has_record(job_id).await? {
         todo.write_lost_lease(job_id, client_id, *lease_expiry)
             .await?;
         let losses = todo.list_lost_leases(job_id).await?;
         if losses.len() >= lost_lease_limit {
-            let Some(body) = todo
-                .get_leased(job_id, *expires_at, client_id, *lease_expiry)
-                .await?
-            else {
-                return Ok(ExpiredLease::Settled(LeaseResolution::Gone));
+            let body = match session_body {
+                Some(body) => body,
+                None => {
+                    let Some(body) = todo
+                        .get_leased(job_id, *expires_at, client_id, *lease_expiry)
+                        .await?
+                    else {
+                        return Ok(ExpiredLease::Settled(LeaseResolution::Gone));
+                    };
+                    body
+                }
             };
             let recorded = resolve_job_terminal(
                 todo,
@@ -743,16 +776,17 @@ fn lost_lease_reason(losses: &[(ClientId, Timestamp)]) -> String {
 #[derive(Debug)]
 pub enum LeaseResolution {
     Recycled,
+    /// A delivered session has ended. Maintenance can now write its failure.
+    RetiringSession,
     /// The job has a record, so the lease was deleted and the job is terminal.
     ResolvedStale,
     /// Another actor resolved the lease first. Benign.
     Gone,
 }
 
-/// Resolve one lease that should no longer be held: recycle its job back to
-/// `avail/`, unless the job has a record. Then the lease is a leftover of the
-/// submit path's best-effort teardown and is deleted, since recycling would make
-/// a finished job claimable again.
+/// Release a lease. A job with a record is already terminal. A delivered
+/// session without a record stays expired for retirement. Other jobs return
+/// to `avail/`.
 pub async fn resolve_or_recycle_lease(
     todo: &dyn TodoStore,
     submissions: &dyn SubmissionStore,
@@ -771,6 +805,7 @@ pub async fn resolve_or_recycle_lease(
         .await?
     {
         RecycleResult::Recycled => Ok(LeaseResolution::Recycled),
+        RecycleResult::RetiringSession => Ok(LeaseResolution::RetiringSession),
         RecycleResult::Gone => Ok(LeaseResolution::Gone),
     }
 }

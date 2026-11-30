@@ -188,7 +188,7 @@ pub fn parquet_schema() -> Schema {
         // Per-run metadata off the `value` axis, e.g. `{"samples_failed": N}`;
         // a JSON string so new keys need no schema change.
         Field::new("eval_metadata", DataType::Utf8, true),
-        // From here on, columns are nullable and appended last (docs/storage.md).
+        // From here on, columns are nullable and appended last (docs/warehouse.md).
         Field::new("parameter_num_images", DataType::Int32, true),
         // Observed VL throughput token counts (measured, not parameters).
         Field::new(
@@ -235,7 +235,7 @@ pub fn parquet_schema() -> Schema {
         // Derivable from `result_id`, but a per-cell tally counts distinct
         // `job_id`: a job has several rows, and a re-score appends copies.
         Field::new("job_id", DataType::Utf8, true),
-        // Verbatim, with no `_sha256`: see `docs/storage.md`.
+        // Verbatim, with no `_sha256`: see `docs/warehouse.md`.
         Field::new("client_configuration", DataType::Utf8, true),
         // Corpus-benchmark parameters: the draft length, and the upstream
         // subset the corpus keeps (NULL = the whole upstream).
@@ -264,7 +264,7 @@ pub fn parquet_schema() -> Schema {
         Field::new("parameter_top_k", DataType::Int32, true),
         Field::new("parameter_min_p", DataType::Float64, true),
         Field::new("parameter_seed", DataType::Int64, true),
-        // Verbatim like `client_configuration`; see `docs/storage.md`.
+        // Verbatim like `client_configuration`; see `docs/warehouse.md`.
         Field::new("client_extras", DataType::Utf8, true),
         // Device telemetry, read by nothing here.
         Field::new("device_hardware_readings", DataType::Utf8, true),
@@ -392,7 +392,7 @@ pub struct MetricRow {
     pub device_linux_thermal_zones_before: Option<Vec<LinuxThermalZone>>,
     pub device_linux_thermal_zones_after: Option<Vec<LinuxThermalZone>>,
     // Device telemetry: a JSON array, or `None`, as on every failure row; see
-    // `docs/storage.md`.
+    // `docs/warehouse.md`.
     pub device_hardware_readings: Option<String>,
     pub device_os_throttling_readings: Option<String>,
     pub readiness_gate_waits: Option<String>,
@@ -508,13 +508,13 @@ pub struct MetricRow {
     /// that the copy scores again. `None` on a copy whose chain of copies
     /// reaches a record that is gone or is not a success, on a copy staged
     /// before copies carried the time, and on a row read back from a file
-    /// written before the column existed. See `docs/storage.md`.
+    /// written before the column existed. See `docs/warehouse.md`.
     pub run_submitted_at: Option<i64>,
     /// Stored exactly as sent; `None` when the submission carried none. See
-    /// `docs/storage.md`.
+    /// `docs/warehouse.md`.
     pub client_configuration: Option<String>,
     /// Stored exactly as sent; `None` when the submission carried none. See
-    /// `docs/storage.md`.
+    /// `docs/warehouse.md`.
     pub client_extras: Option<String>,
     /// ASR: the clip as sent (length, rate, channels). NULL for other types.
     pub parameter_audio_duration_ms: Option<i32>,
@@ -3267,7 +3267,7 @@ mod tests {
     }
 
     /// A file written before the corpus columns existed still reads back, with
-    /// them null — the append-only rule in `docs/storage.md`.
+    /// them null — the append-only rule in `docs/warehouse.md`.
     #[test]
     fn test_vl_spec_decode_none_when_columns_absent() -> anyhow::Result<()> {
         let mut new_row = make_test_row("accept_length", 4.04, "tokens")?;
@@ -3445,7 +3445,7 @@ mod tests {
     }
 
     /// A file written before the sampling columns existed still reads back,
-    /// with them null — the append-only rule in `docs/storage.md`.
+    /// with them null — the append-only rule in `docs/warehouse.md`.
     #[test]
     fn eval_sampling_none_when_columns_absent() -> anyhow::Result<()> {
         let mut new_row = make_test_row("accuracy", 0.61, "ratio")?;

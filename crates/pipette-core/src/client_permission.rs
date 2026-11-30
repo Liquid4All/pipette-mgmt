@@ -257,6 +257,7 @@ mod tests {
     #[rstest]
     #[case(ClientPermission::SubmitResults, "submit_results")]
     #[case(ClientPermission::PerformWork, "perform_work")]
+    #[case(ClientPermission::HostSessions, "host_sessions")]
     fn a_permission_round_trips_through_its_wire_name(
         #[case] permission: ClientPermission,
         #[case] name: &str,
@@ -267,14 +268,13 @@ mod tests {
         Ok(())
     }
 
-    /// Each name belongs to one kind, and the two vocabularies partition the
-    /// keyspace: eighteen names, two and sixteen, none spelled by both.
+    /// A permission name belongs to exactly one principal kind.
     #[test]
-    fn the_keyspace_is_eighteen_names_partitioned_in_two() {
+    fn the_keyspace_is_twenty_two_names_partitioned_in_two() {
         use pipette_plan_types::UserPermission;
 
-        assert_eq!(ClientPermission::VARIANTS.len(), 2);
-        assert_eq!(UserPermission::VARIANTS.len(), 16);
+        assert_eq!(ClientPermission::VARIANTS.len(), 3);
+        assert_eq!(UserPermission::VARIANTS.len(), 19);
 
         let names: std::collections::BTreeSet<&str> = ClientPermission::VARIANTS
             .iter()
@@ -283,16 +283,15 @@ mod tests {
             .collect();
         assert_eq!(
             names.len(),
-            18,
+            22,
             "one keyspace: no name in both vocabularies"
         );
     }
 
-    /// The vocabulary is two names and no more.
     #[test]
-    fn the_vocabulary_holds_two_names() {
-        assert_eq!(ClientPermission::iter().count(), 2);
-        assert_eq!(ClientPermission::VARIANTS.len(), 2);
+    fn the_vocabulary_holds_three_names() {
+        assert_eq!(ClientPermission::iter().count(), 3);
+        assert_eq!(ClientPermission::VARIANTS.len(), 3);
     }
 
     /// A name outside this vocabulary, a user's included, is refused; the wire
@@ -317,6 +316,10 @@ mod tests {
     #[rstest]
     #[case(ClientPermission::PerformWork, ClientPermission::SubmitResults)]
     #[case(ClientPermission::SubmitResults, ClientPermission::PerformWork)]
+    #[case(ClientPermission::HostSessions, ClientPermission::PerformWork)]
+    #[case(ClientPermission::PerformWork, ClientPermission::HostSessions)]
+    #[case(ClientPermission::HostSessions, ClientPermission::SubmitResults)]
+    #[case(ClientPermission::SubmitResults, ClientPermission::HostSessions)]
     fn a_permission_implies_nothing(
         #[case] held: ClientPermission,
         #[case] other: ClientPermission,

@@ -1,7 +1,7 @@
 # Authentication
 
 This doc covers request signing, the two kinds of identity, the permission
-model, signing in from a browser, and what client tags mean for permissions.
+model, and signing in from a browser.
 
 ## 1. Identity model
 
@@ -277,7 +277,7 @@ That request is `POST /api/v1/orgs?dry_run=true` to `mgmt.example` with the body
 `{"slug":"acme"}`, signed by RFC 9421's `test-key-ed25519` (Appendix B.1.4).
 
 **The key names the account.** `keyid` is looked up in the key claim index
-([storage.md §3.1.3](storage.md#313-keys-user-keys-and-the-claim-that-indexes-them)),
+([storage.md §3.1.3](storage.md#313-keys-user_keys-and-the-claim-that-indexes-them)),
 so the request carries no `X-Client-Id`, and a caller needs only its private
 key and the base URL: the key id is `userkey_` plus the SHA-256 of the public
 key. A request carrying an RFC 9421 signature and any of `X-Client-Id`,
@@ -374,27 +374,10 @@ A user's keys are the same mechanism over its own keyspace, and for a user it is
 the only one: no account registers without an invite or a Clerk sign-in
 ([§5.11](#511-users)).
 
-- **Token**: `client_preauth_{key_id}.{secret}`. The older `preauth_{key_id}.{secret}`
-  token and `preauth_key` request field are still accepted, so a client holding
-  an older key still registers; both field spellings in one body are a
-  duplicate-field `400`. The server stores only `sha256(secret)`
-  ([storage.md §3](storage.md#3-metadata-contract)); the full token is shown once
-  at `clients preauth create` and never again. A user's key carries
-  `user_preauth_` instead, so a token presented at the wrong route is refused by
-  the grammar
-  ([storage.md §3.1.5](storage.md#315-permissions-and-pre-auth-each-kinds-own)).
-- **Lifecycle**: single-use or multi-use, expiring after 90 days unless the
-  operator sets another window or none
-  ([cli.md](cli.md#pipette-mgmt-clients-preauth-createlistrevokeprune)). The
-  record is write-once: the only mutation after creation is *deletion*. A
-  single-use key deletes itself when spent, `revoke` deletes on demand, and
-  `prune` deletes expired keys. A multi-use key is never mutated on consume.
-  Single-use is **exactly-once, and holds against simultaneous
-  registrations**: spending a key first creates a spent marker with an
-  exclusive create, so one of any number of concurrent attempts wins and the
-  rest are rejected as unknown. The marker is what holds the key spent, so a
-  spend interrupted before the record was deleted still leaves the key
-  unusable.
+The token format, the stored hash, the lifecycle and the exactly-once spend are
+[storage.md §3](storage.md#3-metadata-contract) and
+[cli.md](cli.md#pipette-mgmt-clients-preauth-createlistrevokeprune).
+
 - **Rejection**: an unknown key, a wrong secret and a spent or pruned key all
   read as "invalid", so the endpoint is not an enumeration oracle. A key whose
   owner was deleted is refused with its own message after the consume, when
@@ -500,7 +483,7 @@ shaped so.
   implied. The table in [Users: Permissions](api/users.md#permissions) is held
   by a test to `UserPermission::implied`, and
   [topology.md §5](topology.md#5-permissions) draws the lattice.
-  `perform_work` and `submit_results` are independent.
+  `perform_work`, `submit_results` and `host_sessions` are independent.
 - **Descriptor catalog.** `edit_any_catalog` implies `edit_catalog`. Neither
   name changes a global entry. `edit_catalog` is an authoring right inside one
   organization, and a service account may hold it. `edit_any_catalog` reaches
@@ -508,6 +491,12 @@ shaped so.
   entries of its organization without either name. A holder of
   `edit_any_catalog` reads the entries of every organization, also when it
   belongs to an organization.
+- **Sessions.** `open_any_sessions` implies `open_sessions`. A session is a
+  person's login on a device. `open_sessions` also cancels the sessions that
+  its holder opened. `cancel_any_sessions` cancels every session, and no other
+  permission implies it. Only a human account can hold a session permission.
+  Only the `server_admin` group includes them. An operator can also grant
+  `open_sessions` by name.
 
 ### 5.2. The vocabulary
 
@@ -594,41 +583,22 @@ inferred at read time, for either kind: an object that is not there grants
 nothing. What each kind holds at creation is stated in
 [Users: Defaults and groups](api/users.md#defaults-and-groups) and
 [Device administration: Device permissions](api/devices.md#device-permissions);
-this section records where each set comes from and why.
+this section records why.
 
-Two ways a set gets written at creation, and one state that is never filled in:
+**A pre-auth key's template is optional rather than an empty set.** A
+repeatable `--permission` flag alone cannot spell an empty set, which is why
+`--no-permissions` exists. Lab devices register through keys, so the template
+is where an operator grants a fleet its rights in one step.
 
-- **A new registration** holds `{submit_results}`, because most registrations
-  are external devices whose owner installs the app, benchmarks the device, and
-  submits the result. That client needs `submit_results` and nothing else. In
-  particular it does not hold `perform_work`: only a lab device fetches queued
-  work.
-- **A pre-auth key** may carry a template.
-  `clients preauth create --permission P` (repeatable) stores
-  `default_permissions` on the key. A key minted without the flag stores no
-  template, and the registration default applies.
-  `clients preauth create --no-permissions` stores an empty template. A
-  repeatable flag alone cannot spell an empty set, which is why the second flag
-  exists. The distinction is why the field on the key is optional rather than
-  an empty set. Lab devices register through keys, so the template is where an
-  operator grants a fleet its rights in one step.
-- **A user** has no registration default. A user pre-auth key carries no
-  template because the account exists before its key, so it is granted directly
-  (`users create --permission` or `users permission add`).
-- **A principal with no permissions object holds nothing**
-  ([§5.8](#58-storage)). This is not a default. It is the absence of one. The
-  state is reachable two ways: a client record registered before permissions
-  existed, and an object an operator removed. Both are **granted by hand**, with
-  `clients permission add`.
-
-  A default here would read a grant out of a record where the *missing object
-  is the evidence that nobody granted anything*, and it would keep doing so,
-  silently and at read time, for every record that later lost its object. Being
-  told a device holds nothing is recoverable in one command; discovering that
-  every un-granted record has been quietly holding a permission is not.
-  `clients permission list` shows `-` for a record with no object and `(none)`
-  for a cleared one, so the records still needing a grant are a listing, not a
-  guess.
+**A principal with no permissions object holds nothing**
+([§5.8](#58-storage)). A default here would read a grant out of a record
+where the *missing object is the evidence that nobody granted anything*, and it
+would keep doing so, silently and at read time, for every record that later
+lost its object. Being told a device holds nothing is recoverable in one
+command; discovering that every un-granted record has been quietly holding a
+permission is not. `clients permission list` shows `-` for a record with no
+object and `(none)` for a cleared one, so the records still needing a grant are
+a listing, not a guess.
 
 ### 5.4. Status and permissions
 
@@ -654,20 +624,6 @@ that makes this matter. Their ceiling is `plan_body_limit_bytes` rather than the
 router default, so a refusal that waited for the body would read a plan-sized
 body for a caller the server declines. A device is refused there from the
 `X-Client-Id` prefix alone, before any signature check ([§5.11](#511-users)).
-
-**The scheduler asks the same two questions, in the same order.** The fleet
-match behind a plan's status, its warnings, and `plans status --explain` counts
-the **working** fleet: clients that are approved *and* hold `perform_work`
-([Device administration: Device status](api/devices.md#device-status)).
-Counting every approved client instead would contradict the permission check:
-the matcher would report a plan `active` against machines the claim path
-refuses, which is the state a fresh registration is in. `--explain` names
-which gate dropped them. The match applies no default of its own: a permission
-object it cannot read grants nothing, exactly as a route's read does
-([§5.3](#53-defaults)). The count is
-recomputed against the live store on every pass, so a grant shows on the next
-one, and `claim`, `heartbeat` and `reclaim` re-read the caller's set, so a
-revocation takes effect on the next request.
 
 ### 5.5. Refusal
 
@@ -713,8 +669,8 @@ A client cannot:
 A grant that names a permission the principal's kind cannot hold is **refused**,
 not filtered, and the message says which kind holds it rather than reporting the
 name as unknown: `"submit_plans" is a user permission; a client cannot hold it.
-One of: submit_results, perform_work`. The refusal is the parse
-([§5.2](#52-the-vocabulary)), so every granting path gets it for free.
+One of: submit_results, perform_work, host_sessions`. Every grant checks the
+permission names against the [permission vocabulary](#52-the-vocabulary).
 
 `permission remove` deliberately takes **either** half of the vocabulary. A
 name a kind cannot hold may still sit in a stored object, and removing it is
@@ -748,80 +704,18 @@ reconstruct who held what and when from the log stream. Over HTTP the request
 span also names who made the change: the signing account as its `client_id`,
 and the device as `target_client_id` ([cli.md](cli.md#logging)).
 
-### 5.7. Visibility
-
-- `GET /clients/me` carries `permissions`, always present, `[]` when the client
-  holds none. The array is what its object holds, including any inert name a
-  client cannot hold ([§5.2](#52-the-vocabulary)). Nothing in the client
-  vocabulary implies anything else, so no expansion happens on this route. It is
-  the user vocabulary that carries the implication rules ([§5.1](#51-the-model)).
-  `PATCH /clients/me` refuses the field on input ([§5.6](#56-assignment)) and
-  reports it in the response.
-- `pipette-mgmt clients list --columns permissions` renders the stored set.
-- What a user reads of a device, its `permissions` and `contact_email`
-  included, is
-  [Device administration: What a device row carries](api/devices.md#what-a-device-row-carries).
-  Which devices can perform work is fleet information under `read_clients`
-  ([§5.10](#510-fleet-disclosure)). A record's `contact_email` goes only to a
-  caller that administers the device because it is often a personal address,
-  and `read_clients` reaches the whole fleet. `GET /clients/me` and the host CLI
-  are unaffected.
-
 ### 5.8. Storage
 
-A principal's set lives in its own object in the auth store, in a keyspace for
-its kind. The keys are in
-[storage.md §3.1.5](storage.md#315-permissions-and-pre-auth-each-kinds-own).
+Where each kind's set lives, and why it is one object outside the client
+record, is [storage.md §3](storage.md#3-metadata-contract). The kind is the
+keyspace and not a prefix on the id, because `ClientId` enforces only a charset
+([§1](#1-identity-model)): a reader that required `ev1_` would drop a client
+whose id lacks it, and a dropped grant reads as no grant.
 
-**The kind is the keyspace, not a prefix on the id.** The two bodies are
-different types ([§5.2](#52-the-vocabulary)), so a reader has to know which it
-is deserializing before it opens the object, and the key tells it. A fleet pass
-lists the client keyspace and gets exactly the fleet. Telling the kinds apart by
-the id's own prefix was the alternative, and it is the one to avoid. `UserId`
-refuses a value without `user_`, but `ClientId` enforces only a charset
-([§1](#1-identity-model)), so an id carrying no recognisable prefix is still a
-client, and a reader that required `ev1_` dropped it. A dropped grant is
-indistinguishable from no grant, which silently removes the client from the
-fleet a job is matched against.
-
-**Why not a field on the client record.** The client record has two writers
-with opposite trust: the device, through `PATCH /clients/me`, and the
-operator, through the CLI. Both overwrite the whole object with no
-precondition. A device that reads its record just before an operator's
-revocation lands, and writes just after, restores the permission. That is a lost
-update in the fail-open direction, caused by the party being revoked. A
-separate object closes the race by construction: the device never causes this
-object to be written. A compare-and-swap on the record would close it too, but
-`If-Match` is optional for `[auth_storage]`
-([storage.md §8](storage.md#storage-and-auth_storage-require-conditional-put))
-and `local_fs` has no equivalent primitive.
-
-**Why not leaf markers like tags.** One marker per permission would make
-`add` and `remove` single writes with no read-modify-write anywhere. But a
-client with no markers and a client never granted look the same, and an
-operator needs the two apart to know which records still need granting
-([§5.3](#53-defaults)). An absent object is a record nobody has granted; an
-object holding `[]` is a set an operator cleared. The two grant alike. The
-distinction is an operator's view, not an authorization rule, which is what
-makes it cheap to keep and expensive to lose.
-
-**Writers.** The server writes this object on no client's request:
-
-- **Registration** writes it before the client record, and the write is not
-  best-effort. A failed permissions write fails the registration: a lab device
-  that lost its template would be unable to claim, and an operator would be
-  re-granting by hand. Seeded tags follow the same rule, since a job can
-  require one ([§7](#7-client-tags)).
-- **The CLI** reads, modifies, and writes. Two operators racing on one client is
-  the residual, and the CLI uses a compare-and-swap on the object's version
-  where the backend honors it.
-- **The administration routes**
-  ([Device administration: Device permissions](api/devices.md#device-permissions)) write through
-  the same read-modify-write, on an administrator's request.
-
-**Reads.** There is no cache, so a revocation takes effect on the client's next
-request. The signature-migration marker can be cached because it only ever
-moves one way; a permission set moves both ways.
+Registration writes the set before the client record, and a failed
+permissions write fails the registration, as a failed tag seed does: a lab
+device that lost its template could not claim. There is no cache, so a
+revocation takes effect on the client's next request.
 
 ### 5.9. Growth
 
@@ -839,75 +733,6 @@ A new permission reaches an existing principal only by an explicit grant.
 Adding a name changes no stored object, because a principal holds a name only
 when its set contains it. A record with no object holds nothing whatever the
 vocabulary gains, so it never picks up a right by a deploy either.
-
-### 5.10. Fleet disclosure
-
-[Device administration: Fleet disclosure](api/devices.md#fleet-disclosure)
-states what a caller is served at each tier and what a device out of reach
-reads as. This section records the surfaces the rule has to cover, the probes
-each one closes, and why the tiers are drawn where they are.
-
-Eight surfaces tell a caller about the fleet:
-
-1. `GET /api/v1/clients` and `GET /api/v1/clients/{client_id}`.
-2. The `warnings` in the report of a filing route ([plan-ingestion.md §6.2](plan-ingestion.md#62-ingestion-time)).
-3. `warnings` and `progress_snapshot.starved_groups` in a plan as its reads and
-   its note edit answer it: `GET /api/v1/plans/{plan_id}`, `GET /api/v1/plans`,
-   `PATCH /api/v1/plans/{plan_id}` and `GET /api/v1/campaigns/{campaign_id}/plan`.
-4. The `fleet` standing and the per-group clause ladder, roster and live match
-   counts in `GET /api/v1/plans/{plan_id}/explain`
-   ([`GET /api/v1/plans/{plan_id}/explain`](api/plans/explain_plan.md)).
-5. The capability-flag vocabulary and its per-flag client counts in
-   `GET /api/v1/clients/capabilities` ([`GET /api/v1/clients/capabilities`](api/devices/get_capability_vocabulary.md)).
-6. Lease holders in `GET /api/v1/plans/{plan_id}/jobs` (and the device names
-   its `results=true` body carries).
-7. The plan document, which names client ids (`clients`, `exclude_clients`) and
-   requirement sets (`requires`, `any_of`, `excludes`, `not_all_of`): its
-   source, the campaign revision routes and the document a revision starts
-   from, and the same six fields of a job body in
-   `GET /api/v1/jobs/{job_id}/plans`.
-8. The device that ran a job, and why the job failed, in a plan's results:
-   `GET /api/v1/plans/{plan_id}/results.csv` and `GET /api/v1/plans/{plan_id}/jobs`
-   with `results=true` ([`GET /api/v1/plans/{plan_id}/results.csv`](api/plans/get_plan_results_csv.md)).
-
-One right gates all eight. If any one were free, a submitter that cannot list
-the fleet would probe it through the cheapest surface: submit a plan requiring
-one flag, read the warning, repeat. Surface 5 returns the complete capability
-vocabulary in one request. It therefore requires the same permission. Surface 6
-closes another probe. A submitter can name fleet members in a plan without a
-fleet list, then read which client took each job. Surface 7 closes the
-largest gap. Plan access follows the campaign. Without the right on surface 7,
-a teammate can read each client id and requirement set that a colleague named.
-Surface 8 names the machine twice: in the row's device, and in the failure
-reason, which is free text. The reason of a job that every eligible client
-failed lists their ids and their count, and a `lease_lost` reason lists the
-clients that lost it.
-
-**Scope.** Reach is the function PIP-525 defines for per-submitter device
-restrictions. A submitter with no restriction on record reaches the whole
-fleet, so until PIP-526 lands `read_clients` and `read_any_clients` show the
-same set, and `read_clients` narrows on its own once restrictions exist. Every
-surface above calls that one reach function, and "out of reach" and "does not
-exist" are the same answer everywhere, which is the requirement PIP-525 states.
-
-**Tiers.** For surfaces 2, 3, 4, 6 and 8 the right gates the projection, not the
-route, because a submitter must be able to file a plan, read its status, and
-ask why it is not running, whatever it holds. Surface 7 has a tier too, but it
-does not redact the document: a document with its values removed does not
-round-trip, so a revision cannot start from it, and the tier withholds the
-whole document instead. Surfaces 1 and 5 have **no** withheld tier, because
-every field they carry is a fleet fact.
-
-A job row's `planned` on the jobs reads is served at both tiers. It is the
-job's `spec` with its secrets removed, and holds no planner warning, no parser
-text and no eligibility, so it names no client and no requirement set.
-Anything added to it is reviewed against this surface again.
-
-The CLI runs with operator storage access and uses the full tier.
-
-The residual is one bit per requirement set: something matches, or nothing
-does. That bit is inseparable from reporting starvation at all. PIP-525 owns
-whether to go further.
 
 ### 5.11. Users
 
@@ -943,7 +768,7 @@ Four things a client cannot be made to do:
 #### The record
 
 **Five fields, deliberately**, and a sixth on a campaign reader
-([storage.md §3.1.1](storage.md#311-the-account-usersuser_idjson)). The record
+([storage.md §3.1.1](storage.md#311-the-account-users)). The record
 starts at what every operator question needs and grows on demand. A field that
 is only *probably* useful is cheaper to add later than to carry, and the list
 below it records what was considered so that adding one is a decision rather
@@ -965,7 +790,7 @@ The reader is the account a publishing job signs as, so a stolen key reads
 what is about to be published and no more.
 
 **Uniqueness on the address.** Claiming an address is an **exclusive create**
-([storage.md §3.1.2](storage.md#312-address--account-user-email-indexemail)), so
+([storage.md §3.1.2](storage.md#312-address--account-user_email_index)), so
 two operators onboarding one person concurrently contend for one key and
 exactly one wins, rather than producing two accounts on one address with a
 grant on one and the registered key on the other. The address is folded at
@@ -1011,85 +836,33 @@ reason is what a later proposal has to argue against.
 
 #### Keys
 
-Each registration carries the public key, `key_details` describing the machine,
-and `added_at`, under the account that owns it
-([storage.md §3.1.3](storage.md#313-keys-user-keys-and-the-claim-that-indexes-them)).
-
 What a caller sees of keys, their ids, revocation and expiry, is
-[Users: Accounts and keys](api/users.md#accounts-and-keys); the reasons follow.
+[Users: Accounts and keys](api/users.md#accounts-and-keys), and how they are
+stored, with the claim that keeps one keypair to one principal, is
+[storage.md §3.1.3](storage.md#313-keys-user_keys-and-the-claim-that-indexes-them).
 
-A keypair belongs to **one** principal, of one kind. A `key_id` is the `sha256`
-of its public key under a `userkey_` prefix, and a client id is the same digest
-under `ev1_`, so without a claim spanning both keyspaces one keypair could
-authenticate as a device *and* as an operator, and the partition above would be
-bypassed by choosing a header. Both registration routes take that claim;
-storage.md §3.1.3 states it, with the write order and what a crash leaves.
-
-`key_details` ("work laptop") is what makes a revocation decidable by a human: a
-key id is 64 hex characters.
-
-Revoking the last remaining key, or the key the request was signed with, is
-permitted because a holder whose only key is compromised must be able to
-retire it at once; refusing in order to keep the account reachable would leave
-the compromised key live.
-
-The holder is not the only one who revokes. An administrator of the account
-revokes one
-([`DELETE /api/v1/users/{user_id}/keys/{key_id}`](api/users/revoke_user_key.md)),
-and the host with `pipette-mgmt users key revoke`. Disabling the account stops
-every key but enabling restores them all, and a stolen key can revoke its
-holder's other keys, so retiring one key cannot depend on the holder.
-
-**A key made for one browser expires**
-([Users: Signing in from a browser](api/users.md#signing-in-from-a-browser)),
-because a browser that is cleared or abandoned without signing out would
-otherwise leave a key that signs as the account for good. A machine's key has
-no `expires_at` and signs until it is revoked. An expired key's record stays,
-listed, until it is revoked.
+An administrator of the account and the host revoke a key too, not only its
+holder: a stolen key can revoke its holder's other keys, so retiring one key
+cannot depend on the holder. A key made for one browser expires, because a
+browser that is cleared or abandoned without signing out would otherwise keep a
+key that signs as the account for good.
 
 #### Provisioning and routes
 
-There are two ways in, and each is an operator's decision
-([Users: User routes](api/users.md#user-routes)):
-
-- **Invited.** An operator creates the account and mints a **user pre-auth key**
-  against it. A key signs as the account, so an administrator mints one only
-  for an account nobody has signed in as yet, holding nothing the administrator
-  does not: it onboards a person and never takes one over
-  ([Users: The rules that make delegation safe](api/users.md#the-rules-that-make-delegation-safe)).
-  The key grants nothing: the operator grants the account itself, with
-  `users create --permission` or `users permission add`. The app shows a
-  minted key once, on the page that minted it, never in the address, the
-  history or storage.
-- **Provisioned.** A Clerk sign-in at a domain a `[clerk]` provision rule names
-  creates the account in the rule's organization, and one at another domain
-  `allowed_domains` lists creates it in a new organization of its own, which it
-  administers ([§5.12](#signing-in-through-clerk)). The rule, or the listed
-  domain, is an operator's grant made in advance.
+There are two ways in, an invite with a user pre-auth key and a Clerk sign-in
+that a provision rule or `allowed_domains` admits, and each is an operator's
+decision ([Users: User routes](api/users.md#user-routes)). There is no
+self-service account, so the decision that an identity may *act* is made on
+the operator's side.
 
 Each grant to an account is logged at `info` with the names it grants, as
 `granted`, whether it comes from `POST /api/v1/users` or a provision rule at a
 Clerk sign-in, as
 `PUT /api/v1/users/{user_id}/permissions` already does.
 
-There is no self-service account: `POST /api/v1/users/register` takes an
-invite and nothing else
-([`POST /api/v1/users/register`](api/users/register_user_key.md)), so the
-decision that an identity may *act* is made on the operator's side. A user's
-pre-auth key is a client's key's design over its own record and its own keyspace
-([storage.md §3.1.5](storage.md#315-permissions-and-pre-auth-each-kinds-own)):
-same hashing, same single- or multi-use, same optional expiry, but it names the
-account it admits and carries neither a permission template nor any of a
-device's attributes. Two records, two token prefixes, two listings, so
-`users preauth list` shows exactly the keys an operator minted for accounts.
-
-**The HTTP surface mirrors the client surface**, and adds only what a
-multi-key principal needs: registering another machine's key with a key the
-account holds, and revoking one
-([Users: User routes](api/users.md#user-routes)). A service account cannot add its
-own key: its organization decides which machines the job signs from, through
-the pre-auth keys its administrator mints, so a leaked key cannot register
-company for itself.
+A service account cannot add its own key: its organization decides which
+machines the job signs from, through the pre-auth keys its administrator mints,
+so a leaked key cannot register company for itself.
 
 #### Signing
 
@@ -1165,33 +938,14 @@ sends and gets is
 [Users: Signing in from a browser](api/users.md#signing-in-from-a-browser);
 this section is the security model.
 
-**A browser holds a key, not a session.** The app is a client of the JSON API
-like any other: every call it makes carries an RFC 9421 signature
-([§2.4](#24-rfc-9421-signatures-user-accounts)), with the same freshness window
-and the same spent-nonce rule, so nothing here is a bearer credential. The
-private key is kept in IndexedDB as a non-extractable `CryptoKey`, so no
-script, the app's included, can read it back out. The server serves the app's
-page and assets to anyone: they hold no data.
-
 **A key may name only itself.** When `GET /api/v1/users/me` is signed with no
 `X-Client-Id`, the payload's principal field is empty, and the account is the
 one the key's claim names
-([storage.md §3.1.3](storage.md#313-keys-user-keys-and-the-claim-that-indexes-them)).
+([storage.md §3.1.3](storage.md#313-keys-user_keys-and-the-claim-that-indexes-them)).
 That is one get before the usual two, not a search, and the claim only picks
 which registration to verify against: the signature still decides. Because an
 RFC 9421 signature (§2.4) names only its key, the app needs no account id to
 sign.
-
-**The browser's key is its own.** The app never keeps a key the account uses
-elsewhere: it makes a fresh keypair in the browser and registers it. A key
-another key or Clerk registers expires ([§5.11](#511-users)); a sign-up key is
-the account's first and may be its only one, so it does not expire, and the
-reader saves it before it is used.
-
-**A terminal's key is approved here too.** A command-line client passes its
-public key to `/app/login/cli` in the query. The code the reader types is
-derived from the key itself, so anyone holding the link can work it out: it
-vouches only that the key shown is the one the reader's own terminal printed.
 
 What it costs: the key is in the browser, so whoever can run script on the
 app's origin can sign as the account while the page is open, though not carry
@@ -1225,59 +979,8 @@ address cut to its domain. A refusal then reads against what the template sent,
 while a token that fails its signature logs only the refusal, since its claims
 are still whatever the caller wrote.
 
-**The address names the account.** A service account is refused because it
-signs with its own keys: a person who can verify its address is not the job.
-The sign-in counts as the account's first, as a key registration does, so no
-administrator can mint a pre-auth key that takes it over afterwards. A
-provisioned account's record is written last, after the address claim, the
+A provisioned account's record is written last, after the address claim, the
 membership and the `org_member` grant
 ([cli.md](cli.md#pipette-mgmt-users-permission-addremovesetlist)), so an
 account that exists is complete. A disabled account is never replaced, which is
 why offboarding is `users disable`.
-
-**Keys from before the first sign-in are shown, not revoked.** An administrator
-who creates an account for an address can register a key to it through a
-pre-auth key before the owner first signs in, and that key signs as the owner
-afterwards. Revoking such keys at the first sign-in would also take the
-machines an owner set up through an invite, so the first Clerk sign-in records
-them instead: the owner's account page marks them, and the audit log names
-them ([Users: Signing in through Clerk](api/users.md#signing-in-through-clerk)).
-Revoking them closes the gap only from then on: a key that one of them added
-later through `POST /api/v1/users/me/keys` is unmarked, and the audit log is
-where its signer shows.
-
-What it costs: Clerk reaches **every account whose address it can verify**, and
-a sign-in registers a key that signs for 7 days, and with it any key the
-account's own `POST /api/v1/users/me/keys` adds. A deployment extends that
-trust to its Clerk instance and to the accounts behind it, such as a Google
-account.
-
-## 6. Device profile
-
-Clients can supply device attributes (hardware, OS, chip model, RAM, etc.) at
-registration via `POST /clients/register`, or set and update them later via
-`PATCH /clients/me` (see [httpapi.md §2.4](httpapi.md#24-patch-clientsme)).
-These attributes form the device profile that the plan assignment system uses
-to match jobs to eligible clients. The profile is entirely optional. A client
-without one can still receive jobs via the explicit `clients` allowlist in the
-job definition.
-
-## 7. Client tags
-
-A client can carry any number of flat **tags** (`team-mobile`, `us-east`). A
-plan targets them as `tag:<tag>` flags
-([plan-ingestion.md §5](plan-ingestion.md#5-capability-matching)), and
-`clients permission add --tag` applies one grant to every client carrying a tag
-([§5.6](#56-assignment)). How they are stored is in
-[storage.md §2](storage.md#2-logical-layout-and-invariants), and who may set
-one and what a device's write of one gets is
-[Device administration: Client tags](api/devices.md#client-tags).
-
-**Only an operator assigns them**, with `pipette-mgmt clients tag`
-([cli.md](cli.md#pipette-mgmt-clients-tag-addremovelist)), or through the
-pre-auth key a client registers with, because a tag decides which work a
-client is offered. A client reads its tags at `GET /clients/me`.
-
-**A tag is not the fleet**: a lab tag can hold hosts that never claim a job and
-miss some that do. Grant `perform_work` against client ids unless the tag is
-known to be exactly the working fleet.

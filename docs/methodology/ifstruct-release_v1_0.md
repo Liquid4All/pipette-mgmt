@@ -8,26 +8,9 @@ scoring contract is [`scoring-service.md`](../scoring-service.md). mgmt owns the
 catalog definition and the proxy/storage path; scoring runs in `pipette-scores`
 and generation in `pipette-clients`.
 
-## What this is
-
-The IFStruct v1.0 release set: the full 2000-task IFStruct benchmark, served as
-the `release_v1_0` dataset and the single canonical IFStruct benchmark in the
-catalog. Each task gives an explicit output schema and
-structural constraints; the model must return JSON or YAML that satisfies them.
-
-Prompts are **humanised**: each is phrased as a natural request that reads like
-a person thinking out loud, and deliberately includes **distractors**: fields the
-requester mentions wanting and then explicitly rejects ("I keep wanting to call
-it `review_title`, but no, keep it `audit_focus`"). A model passes only by
-following the *final, settled* instruction rather than a mentioned-then-discarded
-one.
-
 ## What it measures
 
-Structured-output generation: producing JSON or YAML that satisfies an explicit
-schema and structural constraints (required fields, types, enums, item counts,
-wrapper keys, code fences, no stray commentary) from realistic, human-style
-prompts with embedded misdirection.
+[pipette-scores datasets.md §6](https://github.com/Liquid4All/pipette-scores/blob/main/packages/pipette-scores/docs/datasets.md#6-ifstruct).
 
 ## How it runs
 
@@ -40,14 +23,7 @@ eval id when an entry pins none. No fixed seed is sent.
 
 ## Scoring
 
-Run in `pipette-scores` via the `structured_format` validator, deterministically
-and in a fixed order: strip reasoning, then check code block when required, parse
-(JSON/YAML), no commentary outside the structured value, top-level structure and
-wrapper key, per-field schema (type, required presence, enum, numeric bounds),
-and item count. Reasoning is removed before validation (`<think>…</think>`,
-`[THINK]…[/THINK]`, orphan opening tags, and gpt-oss Harmony channel preambles),
-so a model's visible scratch-work in those forms does not by itself fail the
-no-commentary check. A sample passes only with zero validation errors.
+[pipette-scores scoring.md §3](https://github.com/Liquid4All/pipette-scores/blob/main/packages/pipette-scores/docs/scoring.md#3-ifstruct).
 
 ## Reported metric
 

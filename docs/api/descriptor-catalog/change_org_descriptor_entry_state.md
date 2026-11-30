@@ -19,7 +19,11 @@ recreate a tombstoned name in the same organization. A tombstone is for a
 wrong descriptor. For a typo in a name, use
 [`rename_org_descriptor_entry`](rename_org_descriptor_entry.md). For a typo in
 a quantization label, use
-[`relabel_org_descriptor_member`](relabel_org_descriptor_member.md).
+[`relabel_org_descriptor_member`](relabel_org_descriptor_member.md). For a
+wrong member of an entry with other members, use
+[`remove_org_descriptor_member`](remove_org_descriptor_member.md). For an
+entry that holds another flavor or quantization of another hand-made entry, rename it
+to that entry's name, which merges the two.
 
 ## Statuses
 
@@ -27,5 +31,4 @@ a quantization label, use
 |--------|------|
 | 204 | The state changed |
 | 400 | The body is invalid or tombstone confirmation is absent or wrong |
-| 403 | The caller lacks catalog edit permission |
 | 409 | The entry is tombstoned or the current state does not allow the action |

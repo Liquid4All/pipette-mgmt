@@ -7,8 +7,8 @@ use jiff::Timestamp;
 use pipette_core::denial::DenialRecord;
 use pipette_plan_types::{CachedArtifacts, ClientId, ExpiresAt, JobId};
 use pipette_store::{
-    CampaignBacklog, ClaimOutcome, ClaimResult, ReclaimOutcome, RecycleResult, RedateResult,
-    ReindexBatch, RenewLeaseResult, TodoStore,
+    CampaignBacklog, ClaimOutcome, ClaimResult, LapsedSessionLease, LeaseRenewal, LeaseToSettle,
+    ReclaimOutcome, RecycleResult, RedateResult, ReindexBatch, RenewLeaseResult, TodoStore,
 };
 
 use crate::UnexpectedCalls;
@@ -120,6 +120,18 @@ impl TodoStore for ObservedTodoStore {
         }
         Err(self.unexpected.record("list_leases"))
     }
+    async fn leases_for_settlement(
+        &self,
+        client: Option<&ClientId>,
+    ) -> anyhow::Result<Vec<LeaseToSettle>> {
+        if client.is_none() && !self.allow_listings {
+            return Err(self.unexpected.record("list_leases"));
+        }
+        if client.is_some() {
+            self.record("leases_for_client", &[]);
+        }
+        self.inner.leases_for_settlement(client).await
+    }
     async fn get_leased(
         &self,
         job_id: &JobId,
@@ -136,8 +148,33 @@ impl TodoStore for ObservedTodoStore {
         job_id: &JobId,
         client_id: &ClientId,
         new_expiry: Timestamp,
+        renewal: LeaseRenewal,
     ) -> anyhow::Result<RenewLeaseResult> {
-        self.inner.renew_lease(job_id, client_id, new_expiry).await
+        self.inner
+            .renew_lease(job_id, client_id, new_expiry, renewal)
+            .await
+    }
+    async fn report_session_ready(
+        &self,
+        job_id: &JobId,
+        client_id: &ClientId,
+        report: &pipette_plan_types::SessionReadyReport,
+    ) -> anyhow::Result<pipette_store::SessionReadyResult> {
+        self.inner
+            .report_session_ready(job_id, client_id, report)
+            .await
+    }
+    async fn session_queue_state(
+        &self,
+        job_id: &JobId,
+    ) -> anyhow::Result<pipette_store::SessionQueueState> {
+        self.inner.session_queue_state(job_id).await
+    }
+    async fn get_lapsed_session_lease(
+        &self,
+        lease: &pipette_core::todo_filename::Lease,
+    ) -> anyhow::Result<Option<LapsedSessionLease>> {
+        self.inner.get_lapsed_session_lease(lease).await
     }
     async fn delete_lease(
         &self,
@@ -186,6 +223,14 @@ impl TodoStore for ObservedTodoStore {
     async fn forget_last_grant(&self, job_id: &JobId, client_id: &ClientId) -> anyhow::Result<()> {
         self.inner.forget_last_grant(job_id, client_id).await
     }
+    async fn confirm_session_grant(
+        &self,
+        lease: &pipette_core::todo_filename::Lease,
+        started_at: Timestamp,
+    ) -> anyhow::Result<bool> {
+        self.inner.confirm_session_grant(lease, started_at).await
+    }
+
     async fn reclaim_for_client(
         &self,
         job_id: &JobId,

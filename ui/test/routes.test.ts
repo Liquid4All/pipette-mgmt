@@ -42,6 +42,7 @@ describe("routes", () => {
       { page: "org-campaign-groups", org: "acme" },
       { page: "campaign-group-policies", group_id: "group_1" }, { page: "campaign-group-activity", group_id: "group_1" },
       { page: "campaign-group-settings", group_id: "group_1" },
+      { page: "session-history" }, { page: "session", plan_id: "plan-0195" },
     ];
     for (const route of routes) expect(match(pathOf(route))).toEqual(route);
   });

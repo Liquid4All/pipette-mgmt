@@ -41,6 +41,11 @@ const DEVICE_WRITES: &[(&str, &str, &str)] = &[
     ),
     ("POST", "/plans/claim", "Claim the next job"),
     ("POST", "/plans/{job_id}/reclaim", "Take back a job's lease"),
+    (
+        "PUT",
+        "/plans/{job_id}/ready",
+        "Report that a session accepts a login",
+    ),
 ];
 
 /// Route patterns renamed since events were stored under them, with the
@@ -96,12 +101,13 @@ async fn answer(
         .audit_store
         .as_deref()
         .ok_or_else(|| AppError::NotFound(NEEDS_DATABASE.into()))?;
-    let filter = audit_filter(
+    let mut filter = audit_filter(
         org_id.clone(),
         query.outcome.as_deref(),
         query.actor.as_deref(),
         query.target.as_deref(),
     )?;
+    filter.hide_sessions = org_id.is_some() && !caller.rights.holds(UserPermission::ReadClients);
     // Another organization's events would answer what its redaction hides.
     if let (
         RosterScope::Org(_) | RosterScope::Unaffiliated,
@@ -172,6 +178,10 @@ fn keep_only_org(event: &mut AuditEvent, org_id: &OrgId) {
         AuditAction::CatalogMoveToGlobal { .. } => {}
         // A group id, like a campaign target's, names no organization.
         AuditAction::GroupPolicy { .. } => {}
+        // The record ids of a session, which its targets also name.
+        AuditAction::SessionRequested { .. }
+        | AuditAction::SessionStarted { .. }
+        | AuditAction::SessionEnded { .. } => {}
     }
 }
 

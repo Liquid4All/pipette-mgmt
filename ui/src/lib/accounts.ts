@@ -13,12 +13,37 @@ import type {
   UserStatus, UserView,
 } from "./api-types";
 
-/** Every user permission, in `UserPermission`'s declaration order, which the forms draw. */
-const VOCABULARY: Record<UserPermission, true> = {
-  submit_plans: true, submit_any_plans: true, read_plans: true, read_any_plans: true,
-  cancel_plans: true, cancel_any_plans: true, read_clients: true, read_any_clients: true, read_orgs: true,
-  read_any_orgs: true, manage_orgs: true, manage_any_orgs: true, manage_clients: true, manage_any_clients: true,
-  edit_catalog: true, edit_any_catalog: true,
+/**
+ * The forms show these permissions in `UserPermission` declaration order.
+ * `docs/api/users.md` ("What each name opens") states each one in full.
+ */
+const VOCABULARY: Record<UserPermission, string> = {
+  submit_plans: "File and check plans in the account's campaigns and its organization's campaigns. Create campaigns. " +
+    "Rename, transfer, or delete campaigns that the account owns.",
+  submit_any_plans: "Includes submit_plans. Jobs may reference private benchmarks and vault resources from any organization.",
+  read_plans: "Read the plans of the campaigns that the account reads, and the plans it filed outside a campaign.",
+  read_any_plans: "Read every plan and every model-params row.",
+  cancel_plans: "Cancel plans in the account's campaigns and its organization's campaigns. Cancel plans that the account " +
+    "filed outside a campaign. Session plans require permission to cancel the session.",
+  cancel_any_plans: "Cancel every plan except a session plan.",
+  read_clients: "Read the devices that the account's plans can reach, currently the whole fleet. Read the device " +
+    "inventory of the account's organization. Read device details in plans.",
+  read_any_clients: "Read every device.",
+  read_orgs: "Read the organization of the account: its accounts and the permissions of each.",
+  read_any_orgs: "Read every organization and account, and the private catalog of every organization. With " +
+    "read_clients, also read the devices of every organization.",
+  manage_orgs: "Administer the organization of the account: its accounts, vault resources, private benchmarks " +
+    "and campaigns.",
+  manage_any_orgs: "Administer every organization. Create organizations and write every model-params row.",
+  manage_clients: "Approve, reject, update, or delete the organization's devices. Grant device permissions and " +
+    "create device pre-authentication keys.",
+  manage_any_clients: "Administer every device, and move a device to a different organization.",
+  edit_catalog: "Create and change the descriptor catalog entries of the account's organization.",
+  edit_any_catalog: "Read, create, and change the descriptor catalog entries of every organization.",
+  open_sessions: "Open a session on a device that the account's organization owns. Read sessions that the account " +
+    "opened. Cancel sessions that the account opened.",
+  open_any_sessions: "Open a session on any device.",
+  cancel_any_sessions: "Cancel every session.",
 };
 
 export const USER_PERMISSIONS = Object.keys(VOCABULARY) as UserPermission[];
@@ -126,6 +151,7 @@ export interface PermissionChoice {
   /** The reader may change it: drawn enabled. */
   offered: boolean;
   note: string | null;
+  description: string;
 }
 
 /** Every name's box for `target`, as the server says the reader may grant and revoke it. */
@@ -139,7 +165,7 @@ export function permissionChoices(target: UserDetail): PermissionChoice[] {
       : held && !stored ? "implied"
       : !offered && !held ? "you may not grant it"
       : null;
-    return { name, held, stored, offered, note };
+    return { name, held, stored, offered, note, description: VOCABULARY[name] };
   });
 }
 
